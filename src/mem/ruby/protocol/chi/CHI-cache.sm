@@ -127,6 +127,9 @@ machine(MachineType:Cache, "Cache coherency protocol") :
   // Set when this is used as the home node and point of coherency of the
   // system. Must be false for every other cache level.
   bool is_HN;
+  bool is_CA, default="false";
+  int caha_chiplet_id, default="-1";
+  int caha_slice_id, default="-1";
 
   // Enables direct memory transfers between SNs and RNs when the data is
   // not cache in the HN.
@@ -1002,6 +1005,7 @@ machine(MachineType:Cache, "Cache coherency protocol") :
   // AMO execution/delegation stats. Counts are per controller; nonzero
   // subsets identify RN-F/L1D, L2/AAN, and HN-F roles.
   AMOStats amoStats, constructor="this";
+  CAHAStashStats cahaStats, owned="yes", constructor="this, m_cache_ptr, m_TBEs_ptr, m_snpTBEs_ptr, m_replTBEs_ptr, m_is_CA, m_caha_chiplet_id, m_caha_slice_id, m_node_id_to_chiplet, MachineType_Cache, static_cast<const Cache_CacheEntry *>(nullptr), Cache_State_SC, Cache_State_UC";
 
   // AAN BAT (bypass/admission table): first seen line rejects, later admits.
   // Staged ahead of the AAN dispatch hooks; current CHI flow instantiates it

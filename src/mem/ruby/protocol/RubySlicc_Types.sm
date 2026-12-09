@@ -319,6 +319,66 @@ structure(DelegatoPredictorTable, external = "yes") {
     int getState(Addr);
 }
 
+structure(CAHAStashStats, external = "yes") {
+    int chipletForMachine(MachineID);
+    void recordCaHomeMiss(int, Addr);
+    void recordHaCopyBack(Addr, int, int, int, Tick, bool, bool);
+    void recordCaDownstreamEviction(Addr, int, bool, bool);
+    void incCaReadHits();
+    void incCaReadMisses();
+    void incCaWriteHits();
+    void incCaWriteMisses();
+    void incCaMissLocalHome();
+    void incCaMissRemoteHome();
+    void incCaAllocUnique();
+    void incCaAllocShared();
+    void incCaEvictLocalWBFull();
+    void incCaEvictRemoteWBFull();
+    void incCaEvictLocalWEFull();
+    void incCaEvictRemoteWEFull();
+    void incCaEvictLocalCleanShared();
+    void incCaEvictRemoteCleanShared();
+    void incHaEvictRemoteWBFull();
+    void incHaEvictRemoteWEFull();
+    void incHaEvictRemoteEvict();
+    void incHaEvictLocalWBFull();
+    void incHaEvictLocalWEFull();
+    void incHaEvictLocalEvict();
+    void incHaEvictPeerAlreadyCached();
+    void incHaEvictNoOtherSharer();
+    void incHaDramReadTotal();
+    void incHaDramReadLocalReq();
+    void incHaDramReadRemoteReq();
+    void incHaDctHitTotal();
+    void incHaDctHitLocalReq();
+    void incHaDctHitRemoteReq();
+    void incHaDramWriteTotal();
+    void incHaDramWriteFromRemoteWB();
+    void incHaDramWriteFromLocalWB();
+    void incHaPreventableDramMissTotal();
+    void incHaPreventableFromRemoteWB();
+    void incHaPreventableFromRemoteWE();
+    void incHaPreventableFromLocalWB();
+    void incHaPreventableFromLocalWE();
+    void incHaRemoteEvictReusedByHomeDie();
+    void incHaRemoteEvictReusedByEvictorDie();
+    void incHaStashProbeTotal();
+    void incHaStashProbeHazardActiveTBE();
+    void incHaStashProbeHasInvalidWay();
+    void incHaStashProbeHasCleanReplicaNoSharer();
+    void incHaStashProbeHasCleanUniqueNoSharer();
+    void incHaStashProbeNoSafeSlot();
+    void incHaStashProbeSumInvalidWays();
+    void incHaStashProbeSumCleanReplicaNoSharerWays();
+    void recordReuseCycles(Tick);
+    void recordHaEvictShadow(Addr, int, bool, Tick, bool);
+    void eraseHaEvictShadow(Addr);
+    void recordHaDramRead(Addr, int, int, Tick, Tick);
+    void recordHaDctHit(int, int);
+    void recordHaDramWrite(bool);
+    void probeCoLocatedCA(int, int, Addr);
+}
+
 structure(AMOStats, external = "yes") {
     void incCoreAtomicLoad();
     void incNearL1AMO();

@@ -171,6 +171,24 @@ CacheMemory::findTagInSetIgnorePermissions(int64_t cacheSet,
     return -1; // Not found
 }
 
+void
+CacheMemory::getSetEntriesReadOnly(
+    Addr address, std::vector<const AbstractCacheEntry *> &valid_entries,
+    int &invalid_ways) const
+{
+    Addr line = makeLineAddress(address);
+    int64_t set = addressToCacheSet(line);
+    for (int way = 0; way < m_cache_assoc; ++way) {
+        const AbstractCacheEntry *entry = m_cache[set][way];
+        if (entry == nullptr ||
+            entry->m_Permission == AccessPermission_NotPresent) {
+            ++invalid_ways;
+        } else {
+            valid_entries.push_back(entry);
+        }
+    }
+}
+
 // Given an unique cache block identifier (idx): return the valid address
 // stored by the cache block.  If the block is invalid/notpresent, the
 // function returns the 0 address

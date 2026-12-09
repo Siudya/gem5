@@ -45,6 +45,7 @@
 
 Tick clockEdge();
 Tick curTick();
+Tick clockPeriod();
 Tick cyclesToTicks(Cycles c);
 Cycles ticksToCycles(Tick t);
 void set_cache_entry(AbstractCacheEntry b);
@@ -56,6 +57,34 @@ MachineID mapAddressToMachine(Addr addr, MachineType mtype);
 MachineID mapAddressToAtomicReturnMachine(Addr addr);
 bool shouldRouteAddressToAAN(Addr addr);
 bool isAANOwner(Addr addr, MachineID owner);
+
+// Demand data requests share send actions with other CHI transactions.
+bool isCahaDemandRead(TBE tbe) {
+  return !tbe.is_local_pf && !tbe.is_remote_pf &&
+         (tbe.reqType == CHIRequestType:ReadShared ||
+          tbe.reqType == CHIRequestType:ReadNotSharedDirty ||
+          tbe.reqType == CHIRequestType:ReadOnce ||
+          tbe.reqType == CHIRequestType:ReadUnique);
+}
+
+void recordCahaDramRead(TBE tbe) {
+  if (is_HN && caha_chiplet_id >= 0 && isCahaDemandRead(tbe)) {
+    int req_die := cahaStats.chipletForMachine(tbe.requestor);
+    if (req_die >= 0) {
+      cahaStats.recordHaDramRead(tbe.addr, req_die, caha_chiplet_id,
+                                curTick(), clockPeriod());
+    }
+  }
+}
+
+void recordCahaDctHit(TBE tbe) {
+  if (is_HN && caha_chiplet_id >= 0 && isCahaDemandRead(tbe)) {
+    int req_die := cahaStats.chipletForMachine(tbe.requestor);
+    if (req_die >= 0) {
+      cahaStats.recordHaDctHit(req_die, caha_chiplet_id);
+    }
+  }
+}
 
 void incomingTransactionStart(Addr, Event, State, bool);
 void incomingTransactionEnd(Addr, State);

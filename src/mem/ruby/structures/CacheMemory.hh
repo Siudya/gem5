@@ -118,6 +118,10 @@ class CacheMemory : public SimObject
     AbstractCacheEntry* lookup(Addr address);
     const AbstractCacheEntry* lookup(Addr address) const;
 
+    void getSetEntriesReadOnly(
+        Addr address, std::vector<const AbstractCacheEntry *> &valid_entries,
+        int &invalid_ways) const;
+
     Cycles getTagLatency() const { return tagArray.getLatency(); }
     Cycles getDataLatency() const { return dataArray.getLatency(); }
 

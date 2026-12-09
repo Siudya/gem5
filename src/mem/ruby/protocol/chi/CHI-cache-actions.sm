@@ -262,6 +262,12 @@ action(Initiate_Request, desc="") {
   }
   DirEntry dir_entry := getDirEntry(address);
   copyCacheAndDir(cache_entry, dir_entry, tbe, initial);
+  if (is_HN && caha_chiplet_id >= 0 &&
+      (tbe.reqType == CHIRequestType:WriteUniqueFull ||
+       tbe.reqType == CHIRequestType:WriteUniqueZero ||
+       tbe.reqType == CHIRequestType:MakeReadUnique)) {
+    cahaStats.eraseHaEvictShadow(address);
+  }
 
   tbe.use_DMT := is_HN && enable_DMT;
   tbe.use_DCT := enable_DCT;
@@ -460,6 +466,9 @@ action(StallActionOnHazard, desc="") {
 }
 
 action(Initiate_ReadShared_Miss, desc="") {
+  if (is_CA && isCahaDemandRead(tbe)) {
+    cahaStats.incCaReadMisses();
+  }
   tbe.actions.push(Event:ReadMissPipe);
   if (is_HN && tbe.use_DMT) {
     tbe.requestorToBeExclusiveOwner := true;
@@ -483,6 +492,9 @@ action(Initiate_ReadShared_Miss, desc="") {
 }
 
 action(Initiate_ReadShared_Hit, desc="") {
+  if (is_CA && isCahaDemandRead(tbe)) {
+    cahaStats.incCaReadHits();
+  }
   tbe.actions.push(Event:ReadHitPipe);
   tbe.actions.push(Event:DataArrayRead);
   tbe.actions.push(Event:WaitCompAck);
@@ -491,6 +503,10 @@ action(Initiate_ReadShared_Hit, desc="") {
 }
 
 action(Initiate_ReadShared_HitUpstream, desc="") {
+  if (is_CA && isCahaDemandRead(tbe)) {
+    cahaStats.incCaReadMisses();
+  }
+  recordCahaDctHit(tbe);
   tbe.actions.push(Event:ReadMissPipe);
   if (tbe.use_DCT) {
     tbe.actions.push(Event:SendSnpSharedFwdToOwner);
@@ -505,6 +521,10 @@ action(Initiate_ReadShared_HitUpstream, desc="") {
 }
 
 action(Initiate_ReadShared_HitUpstream_NoOwner, desc="") {
+  if (is_CA && isCahaDemandRead(tbe)) {
+    cahaStats.incCaReadMisses();
+  }
+  recordCahaDctHit(tbe);
   tbe.actions.push(Event:ReadMissPipe);
   if (tbe.use_DCT) {
     tbe.actions.push(Event:SendSnpSharedFwdToSharer);
@@ -549,6 +569,9 @@ action(Initiate_ReadNoSnp_Hit, desc="") {
 }
 
 action(Initiate_ReadOnce_Miss, desc="") {
+  if (is_CA && isCahaDemandRead(tbe)) {
+    cahaStats.incCaReadMisses();
+  }
   // drop at the end if not doing a fill
   tbe.dataToBeInvalid := tbe.doCacheFill == false;
 
@@ -584,6 +607,9 @@ action(Initiate_ReadOnce_Miss, desc="") {
 }
 
 action(Initiate_ReadOnce_Hit, desc="") {
+  if (is_CA && isCahaDemandRead(tbe)) {
+    cahaStats.incCaReadHits();
+  }
   tbe.actions.push(Event:ReadHitPipe);
   tbe.actions.push(Event:DataArrayRead);
   tbe.actions.push(Event:WaitCompAck);
@@ -592,6 +618,10 @@ action(Initiate_ReadOnce_Hit, desc="") {
 }
 
 action(Initiate_ReadOnce_HitUpstream, desc="") {
+  if (is_CA && isCahaDemandRead(tbe)) {
+    cahaStats.incCaReadMisses();
+  }
+  recordCahaDctHit(tbe);
   tbe.actions.push(Event:ReadMissPipe);
   if (tbe.use_DCT) {
     tbe.actions.push(Event:SendSnpOnceFwd);
@@ -617,6 +647,9 @@ action(Initiate_ReadOnce_HitUpstream, desc="") {
 
 
 action(Initiate_ReadUnique_Miss, desc="") {
+  if (is_CA) {
+    cahaStats.incCaWriteMisses();
+  }
   tbe.actions.push(Event:ReadMissPipe);
   if (is_HN && tbe.use_DMT) {
     tbe.requestorToBeExclusiveOwner := true;
@@ -645,6 +678,13 @@ action(Initiate_ReadUnique_AutoUpgrade, desc="") {
 }
 
 action(Initiate_ReadUnique_Upgrade, desc="") {
+  if (is_CA) {
+    if (tbe.dataValid) {
+      cahaStats.incCaWriteHits();
+    } else {
+      cahaStats.incCaWriteMisses();
+    }
+  }
   // must use the transitions with auto upgrade otherwise
   assert(is_HN == false);
   assert((tbe.dataValid && tbe.dataUnique) == false);
@@ -675,6 +715,9 @@ action(Initiate_ReadUnique_Upgrade, desc="") {
 }
 
 action(Initiate_ReadUnique_Hit, desc="") {
+  if (is_CA) {
+    cahaStats.incCaWriteHits();
+  }
   tbe.actions.push(Event:ReadHitPipe);
   tbe.actions.push(Event:DataArrayRead);
   tbe.actions.push(Event:WaitCompAck);
@@ -683,6 +726,10 @@ action(Initiate_ReadUnique_Hit, desc="") {
 }
 
 action(Initiate_ReadUnique_HitUpstream, desc="") {
+  if (is_CA) {
+    cahaStats.incCaWriteMisses();
+  }
+  recordCahaDctHit(tbe);
   tbe.actions.push(Event:ReadMissPipe);
   // SnpUniqueFwd can be used only if the line is cached at a single
   // requester; so force it off if that's the case
@@ -707,6 +754,9 @@ action(Initiate_ReadUnique_HitUpstream, desc="") {
 }
 
 action(Initiate_ReadUnique_Hit_InvUpstream, desc="") {
+  if (is_CA) {
+    cahaStats.incCaWriteHits();
+  }
   tbe.actions.push(Event:ReadHitPipe);
   tbe.actions.push(Event:SendSnpCleanInvalid);
   tbe.actions.pushNB(Event:DataArrayRead);
@@ -716,6 +766,13 @@ action(Initiate_ReadUnique_Hit_InvUpstream, desc="") {
 }
 
 action(Initiate_MakeReadUnique_Hit_InvUpstream, desc="") {
+  if (is_CA) {
+    if (tbe.dataValid) {
+      cahaStats.incCaWriteHits();
+    } else {
+      cahaStats.incCaWriteMisses();
+    }
+  }
   assert(tbe.reqType == CHIRequestType:MakeReadUnique);
   tbe.actions.push(Event:ReadHitPipe);
   if (tbe.dir_sharers.count() > 1) {
@@ -752,6 +809,13 @@ action(Finish_MakeReadUnique, desc="") {
 }
 
 action(Initiate_CleanUnique, desc="") {
+  if (is_CA) {
+    if (tbe.dataValid) {
+      cahaStats.incCaWriteHits();
+    } else {
+      cahaStats.incCaWriteMisses();
+    }
+  }
   tbe.actions.push(Event:ReadMissPipe); // TODO need another latency pipe ??
 
   // invalidates everyone except requestor
@@ -770,6 +834,9 @@ action(Initiate_CleanUnique, desc="") {
 }
 
 action(Initiate_CleanUnique_Stale, desc="") {
+  if (is_CA) {
+    cahaStats.incCaWriteMisses();
+  }
   // requestor don't have the line anymore; send response but don't update the
   // directory on CompAck. The requestor knows we are not tracking it and will
   // send a ReadUnique later
@@ -1815,6 +1882,21 @@ action(Initiate_AtomicNoReturn_Miss, desc="") {
 }
 
 action(Initiate_CopyBack, desc="") {
+  if (is_HN && caha_chiplet_id >= 0 &&
+      (tbe.reqType == CHIRequestType:WriteBackFull ||
+       tbe.reqType == CHIRequestType:WriteEvictFull)) {
+    int src_die := cahaStats.chipletForMachine(tbe.requestor);
+    if (src_die >= 0) {
+      bool other_sharer := tbe.dir_sharers.count() > 0;
+      if (tbe.dir_sharers.isElement(tbe.requestor)) {
+        other_sharer := tbe.dir_sharers.count() > 1;
+      }
+      cahaStats.recordHaCopyBack(address, src_die, caha_chiplet_id,
+                                 caha_slice_id, curTick(),
+                                 tbe.reqType == CHIRequestType:WriteBackFull,
+                                 other_sharer);
+    }
+  }
   // expect to receive this data after Send_CompDBIDResp
   if (tbe.reqType == CHIRequestType:WriteBackFull) {
     tbe.expected_req_resp.addExpectedDataType(CHIDataType:CBWrData_UD_PD);
@@ -1869,6 +1951,14 @@ action(Finish_CopyBack_Stale, desc="") {
 }
 
 action(Initiate_Evict, desc="") {
+  if (is_HN && caha_chiplet_id >= 0) {
+    int src_die := cahaStats.chipletForMachine(tbe.requestor);
+    if (src_die == caha_chiplet_id) {
+      cahaStats.incHaEvictLocalEvict();
+    } else if (src_die >= 0) {
+      cahaStats.incHaEvictRemoteEvict();
+    }
+  }
   if ((is_HN == false) && (tbe.dir_sharers.count() == 1) &&
       (tbe.dataValid == false)) {
     // last sharer and we also don't have a copy the line, so we also need to
@@ -2081,6 +2171,9 @@ action(Initiate_Replacement_WB, desc="") {
 
 
 action(Send_ReadShared, desc="") {
+  if (is_CA && isCahaDemandRead(tbe)) {
+    cahaStats.recordCaHomeMiss(caha_chiplet_id, address);
+  }
   assert(is_HN == false);
   assert(tbe.dataValid == false);
 
@@ -2110,6 +2203,7 @@ action(Send_ReadShared, desc="") {
 }
 
 action(Send_ReadNoSnp, desc="") {
+  recordCahaDramRead(tbe);
   assert(is_HN);
   assert((tbe.use_DMT == false) ||
          ((tbe.reqType == CHIRequestType:AtomicReturn) ||
@@ -2150,6 +2244,7 @@ action(Send_ReadNoSnp_Central, desc="") {
 }
 
 action(Send_ReadNoSnpDMT, desc="") {
+  recordCahaDramRead(tbe);
   assert(is_HN);
   assert(tbe.use_DMT);
 
@@ -2169,6 +2264,9 @@ action(Send_ReadNoSnpDMT, desc="") {
 }
 
 action(Send_ReadOnce, desc="") {
+  if (is_CA && isCahaDemandRead(tbe)) {
+    cahaStats.recordCaHomeMiss(caha_chiplet_id, address);
+  }
   assert(is_HN == false);
   assert(tbe.dataValid == false);
 
@@ -2190,6 +2288,9 @@ action(Send_ReadOnce, desc="") {
 }
 
 action(Send_ReadUnique, desc="") {
+  if (is_CA && isCahaDemandRead(tbe)) {
+    cahaStats.recordCaHomeMiss(caha_chiplet_id, address);
+  }
   assert((tbe.dataValid && tbe.dataUnique) == false);
 
   // Flag-driven paths (ar_fwd) hold expected_req_resp at the sentinel and track
@@ -2259,6 +2360,9 @@ action(Send_CleanUnique, desc="") {
 
 action(Send_Evict, desc="") {
   assert(is_valid(tbe));
+  if (is_CA) {
+    cahaStats.recordCaDownstreamEviction(address, caha_chiplet_id, false, true);
+  }
   assert(is_HN == false);
   assert(tbe.expected_req_resp.hasExpected() == false);
   clearExpectedReqResp(tbe);
@@ -2284,6 +2388,9 @@ action(Send_InvSnpResp, desc="") {
 
 action(Send_WriteBackOrWriteEvict, desc="") {
   assert(is_valid(tbe));
+  if (is_CA) {
+    cahaStats.recordCaDownstreamEviction(address, caha_chiplet_id, tbe.dataDirty, false);
+  }
   assert(tbe.dataBlkValid.isFull());
   assert(tbe.dataValid ||
          (tbe.dir_ownerIsExcl && tbe.dataUnique && tbe.dataDirty));
@@ -2337,6 +2444,13 @@ action(Send_WriteCleanFull, desc="") {
 
 action(Send_WriteNoSnp, desc="") {
   assert(is_valid(tbe));
+  if (is_HN && caha_chiplet_id >= 0 &&
+      tbe.reqType == CHIRequestType:WriteBackFull) {
+    int src_die := cahaStats.chipletForMachine(tbe.requestor);
+    if (src_die >= 0) {
+      cahaStats.recordHaDramWrite(src_die != caha_chiplet_id);
+    }
+  }
 
   enqueue(reqOutPort, CHIRequestMsg, request_latency) {
     prepareRequest(tbe, CHIRequestType:WriteNoSnp, out_msg);
@@ -4401,6 +4515,13 @@ action(CheckCacheFill, desc="") {
 
   } else if (need_fill && cache.cacheAvail(address)) {
     // don't have a cache block, but there is space to allocate one
+    if (is_CA) {
+      if (tbe.dataUnique) {
+        cahaStats.incCaAllocUnique();
+      } else {
+        cahaStats.incCaAllocShared();
+      }
+    }
     set_cache_entry(cache.allocate(address, new CacheEntry));
     tbe.actions.pushFront(Event:DataArrayWriteOnFill);
     tbe.actions.pushFront(Event:FillPipe);

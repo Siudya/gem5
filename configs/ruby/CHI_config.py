@@ -319,6 +319,9 @@ class Base_CHI_Cache_Controller(CHI_Cache_Controller):
         # this controller (near L1/L2, centralized HN-F, delegated owner,
         # and AAN alike). The SLICC default of 0 makes atomics compute-free.
         self.atomic_op_latency = 3
+        self.is_CA = False
+        self.caha_chiplet_id = -1
+        self.caha_slice_id = -1
 
 
 class CHI_L1Controller(Base_CHI_Cache_Controller):
@@ -969,6 +972,9 @@ class CHI_CA(CHI_Node):
         # Skip PA[9:6] (the slice-select bits) in set-index computation
         ca_cache = cache_type(start_index_bit=10, is_icache=False)
         self._cntrl = CHI_CAController(ruby_system, ca_cache)
+        self._cntrl.is_CA = True
+        self._cntrl.caha_chiplet_id = ca_idx // 16
+        self._cntrl.caha_slice_id = ca_idx % 16
 
         # ca_idx mod 16 gives the slice within the chiplet; die-0 and die-1 CAs
         # of the same slice are reached via separate per-die downstream lists.
@@ -1053,6 +1059,9 @@ class CHI_HA(CHI_HNF):
 
         ll_cache = _HADummyCache()
         self._cntrl = CHI_HAController(ruby_system, ll_cache, addr_ranges)
+        self._cntrl.is_CA = False
+        self._cntrl.caha_chiplet_id = ha_idx // 16
+        self._cntrl.caha_slice_id = ha_idx % 16
 
         if parent is None:
             self.cntrl = self._cntrl

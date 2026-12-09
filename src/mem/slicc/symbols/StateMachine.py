@@ -356,6 +356,7 @@ if buildEnv["PROTOCOL"] == "${protocol}":
 #define __${header_string}_CONTROLLER_HH__
 
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
 
@@ -575,7 +576,10 @@ void unset_tbe(${{self.TBEType.c_ident}}*& m_tbe_ptr);
         )
         for var in self.objects:
             th = var.get("template", "")
-            code("${{var.type.c_ident}}$th* m_${{var.ident}}_ptr;")
+            if "owned" in var:
+                code("std::unique_ptr<${{var.type.c_ident}}$th> m_${{var.ident}}_ptr;")
+            else:
+                code("${{var.type.c_ident}}$th* m_${{var.ident}}_ptr;")
 
         code.dedent()
         code(
@@ -825,7 +829,11 @@ $c_ident::init()
                 else:
                     # Normal Object
                     th = var.get("template", "")
-                    expr = f"{vid}  = new {vtype.c_ident}{th}"
+                    obj_type = f"{vtype.c_ident}{th}"
+                    if "owned" in var:
+                        expr = f"{vid} = std::make_unique<{obj_type}>"
+                    else:
+                        expr = f"{vid}  = new {obj_type}"
                     args = ""
                     if "non_obj" not in vtype and not vtype.isEnumeration:
                         args = var.get("constructor", "")
