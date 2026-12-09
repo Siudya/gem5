@@ -1,7 +1,7 @@
 # Copyright (c) 2026
 # All rights reserved.
 
-"""Delegato custom route-table helpers."""
+"""Custom route-table helpers for the 32-core dual-chiplet CA-HA topology."""
 
 import importlib.machinery
 import os
@@ -40,7 +40,7 @@ def read_route_config(file):
     config_dir = os.path.dirname(os.path.abspath(file))
     sys.path.insert(0, config_dir)
     loader = importlib.machinery.SourceFileLoader(
-        "delegato_route_config", file
+        "caha_route_config", file
     )
     route_config = types.ModuleType(loader.name)
     try:
@@ -50,12 +50,11 @@ def read_route_config(file):
     return route_config
 
 
-def configure_system_route_helpers(options, chi_config, *, single_die=False):
+def configure_system_route_helpers(options, chi_config):
     route_config = (
         read_route_config(chi_config)
         if isinstance(chi_config, str) else chi_config
     )
-    single_die = bool(getattr(route_config, "SINGLE_DIE", single_die))
 
     def create_hnf_ranges(CHI_HNF, sysranges, hnf_list):
         return create_hnf_ranges_from_route_table(
@@ -64,10 +63,10 @@ def configure_system_route_helpers(options, chi_config, *, single_die=False):
 
     def configure_route_table(ruby_system, system):
         return configure_custom_route_table(
-            ruby_system, system, route_config, single_die=single_die
+            ruby_system, system, route_config
         )
 
-    options._delegato_route_config = route_config
+    options._caha_route_config = route_config
     options._create_custom_hnf_ranges = create_hnf_ranges
     options._configure_custom_route_table = configure_route_table
     options._custom_route_ranges_by_version = custom_route_ranges_by_version
@@ -128,13 +127,7 @@ def _controllers(nodes):
     ]
 
 
-def configure_custom_route_table(
-    ruby_system,
-    system,
-    route_config,
-    *,
-    single_die=False,
-):
+def configure_custom_route_table(ruby_system, system, route_config):
     """Install node metadata and address route tables on a RubySystem."""
 
     node_id_base = getattr(route_config, "NODE_ID_BASE", None)
@@ -172,19 +165,22 @@ def configure_custom_route_table(
         if hasattr(cpu, "l2")
     ]
     hnf_controllers = _controllers(getattr(ruby_system, "hnf", []))
-    aan_controllers = _controllers(getattr(ruby_system, "aan", []))
+    ca_controllers = _controllers(getattr(ruby_system, "ca", []))
     snf_controllers = _controllers(getattr(ruby_system, "snf", []))
     rom_snf_controllers = _controllers(getattr(ruby_system, "rom_snf", []))
     mn_controllers = _controllers(getattr(ruby_system, "mn", []))
     dma_controllers = _controllers(getattr(ruby_system, "dma_rni", []))
-    io_controllers = _controllers([getattr(ruby_system, "io_rni")]) \
-        if hasattr(ruby_system, "io_rni") else []
+    io_controllers = (
+        _controllers([getattr(ruby_system, "io_rni")])
+        if hasattr(ruby_system, "io_rni")
+        else []
+    )
 
-    if not hnf_controllers:
-        _fatal("custom route table requires HNF nodes")
+    if not hnf_controllers or not ca_controllers:
+        _fatal("CA-HA custom route table requires both HA (hnf) and CA nodes")
 
     def chiplet_by_index(idx, per_chiplet):
-        return 0 if single_die else min(1, idx // per_chiplet)
+        return min(1, idx // max(1, per_chiplet))
 
     def add_indexed(node_key, controllers, chiplet_fn, role=None):
         if role is None:
@@ -195,47 +191,12 @@ def configure_custom_route_table(
             builder.add_node(cntrl, role, chiplet_fn(idx), node_id)
             configured_node_ids.add(node_id)
 
-    add_indexed(
-        "L1I",
-        l1i_controllers,
-        lambda idx: chiplet_by_index(idx, max(1, len(cpus) // 2)),
-    )
-    add_indexed(
-        "L1D",
-        l1d_controllers,
-        lambda idx: chiplet_by_index(idx, max(1, len(cpus) // 2)),
-    )
-    add_indexed(
-        "RNF",
-        l2_controllers,
-        lambda idx: chiplet_by_index(idx, max(1, len(l2_controllers) // 2)),
-    )
-    add_indexed(
-        "HNF",
-        hnf_controllers,
-        lambda idx: chiplet_by_index(
-            idx,
-            len(hnf_controllers) if single_die
-            else max(1, len(hnf_controllers) // 2),
-        ),
-    )
-    add_indexed(
-        "AAN",
-        aan_controllers,
-        lambda idx: chiplet_by_index(
-            idx,
-            len(aan_controllers) if single_die
-            else max(1, len(aan_controllers) // 2),
-        ),
-    )
-    add_indexed(
-        "SNF",
-        snf_controllers,
-        lambda idx: chiplet_by_index(
-            idx,
-            max(1, len(snf_controllers) // 2),
-        ),
-    )
+    add_indexed("L1I", l1i_controllers, lambda idx: chiplet_by_index(idx, len(cpus) // 2))
+    add_indexed("L1D", l1d_controllers, lambda idx: chiplet_by_index(idx, len(cpus) // 2))
+    add_indexed("RNF", l2_controllers, lambda idx: chiplet_by_index(idx, len(l2_controllers) // 2))
+    add_indexed("HNF", hnf_controllers, lambda idx: chiplet_by_index(idx, len(hnf_controllers) // 2))
+    add_indexed("CA", ca_controllers, lambda idx: chiplet_by_index(idx, len(ca_controllers) // 2))
+    add_indexed("SNF", snf_controllers, lambda idx: chiplet_by_index(idx, len(snf_controllers) // 2))
     add_indexed("BOOT_SNF", rom_snf_controllers, lambda idx: 0, role="SNF")
     add_indexed("MN", mn_controllers, lambda idx: 0)
     add_indexed("RNI", dma_controllers + io_controllers, lambda idx: 0)

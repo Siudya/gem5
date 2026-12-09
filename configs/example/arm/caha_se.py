@@ -1,7 +1,7 @@
 # Copyright (c) 2026
 # All rights reserved.
 
-"""Delegato CHI syscall-emulation workload runner."""
+"""Dual-chiplet 32-core CA-HA CHI syscall-emulation workload runner."""
 
 import argparse
 import math
@@ -16,19 +16,20 @@ m5.util.addToPath("../..")
 from common import ObjectList
 from common.cores.arm import HPI, O3_ARM_v7a
 from ruby import Ruby
-from amo_policy import (
-    add_amo_policy_args,
-    apply_ablation_overrides,
-    resolve_amo_policy,
-)
-from delegato_routing_helper import (
+from caha_routing_helper import (
     cache_chiplet_map_from_route_nodes,
     configure_system_route_helpers,
 )
 
 
-class DelegatoO3CPU(O3_ARM_v7a.O3_ARM_v7a_3):
-    """O3 CPU configuration matching Delegato paper Table 3."""
+NUM_CPUS = 32
+NUM_CA_HA_SLICES = 32
+NUM_MEM_CHANNELS = 8
+NOC_CONFIG_NAME = "ca_ha_4x12.py"
+
+
+class CAHAO3CPU(O3_ARM_v7a.O3_ARM_v7a_3):
+    """8-wide server-class ARM O3 CPU configuration."""
 
     fetchWidth = 8
     decodeWidth = 8
@@ -54,7 +55,7 @@ cpu_types = {
     "timing": TimingSimpleCPU,
     "minor": MinorCPU,
     "hpi": HPI.HPI,
-    "o3": DelegatoO3CPU,
+    "o3": CAHAO3CPU,
 }
 
 
@@ -83,75 +84,30 @@ def _append_redirect_paths(system, redirects):
 
 
 def _configure_topology(args, parser):
-    if args.num_cpus not in (4, 16, 32):
-        parser.error("--num-cpus only supports 4, 16, or 32")
     if args.heartbeat_insts < 0:
         parser.error("--heartbeat-insts must be a non-negative integer")
-    apply_ablation_overrides(args)
-    policy = resolve_amo_policy(
-        args.amo_policy,
-        args.l1d_amo_policy,
-        args.aan_amo_policy,
-        args.hnf_amo_policy,
-    )
-    if policy.aan_policy != "bypass" and args.num_cpus not in (16, 32):
-        parser.error("AAN policies require --num-cpus 16 or 32")
+    if args.d2d_link_latency < 1:
+        parser.error("--d2d-link-latency must be >= 1")
+    if args.d2d_link_width < 1:
+        parser.error("--d2d-link-width must be >= 1")
 
-    if args.num_cpus == 4:
-        noc_name = "delegato_single_2x4.py"
-        args.num_l3caches = 4
-        args.num_dirs = 2
-        args.mem_channels = 2
-        print("Using single-die 2x4 mesh (4-core fast-test config)")
-    elif args.num_cpus == 16:
-        noc_name = "delegato_4x8.py"
-        args.num_l3caches = 16
-        args.num_dirs = 8
-        args.mem_channels = 8
-        print("Using dual-chiplet 4x8 mesh (16-core default config)")
-    else:
-        noc_name = "delegato_4x12.py"
-        args.num_l3caches = 32
-        args.num_dirs = 8
-        args.mem_channels = 8
-        print("Using dual-chiplet 4x12 mesh (32-core full config)")
-
+    args.num_cpus = NUM_CPUS
+    args.num_l2caches = 1
+    args.num_l3caches = NUM_CA_HA_SLICES
+    args.num_dirs = NUM_MEM_CHANNELS
+    args.mem_channels = NUM_MEM_CHANNELS
     args.topology = "CustomMesh"
     args.chi_config = os.path.join(
-        os.path.dirname(__file__), "..", "noc_config", noc_name
+        os.path.dirname(__file__), "..", "noc_config", NOC_CONFIG_NAME
     )
     args.network = "garnet"
     args.ruby_clock = "2GHz"
-    # 256-bit (32B) links inside each chiplet; the D2D links are widened
-    # via SerDes bridges in CustomMesh (default 64B/flit -> 4 links x 64B
-    # x 2GHz = 512 GB/s per direction, Grace NVLink-C2C class, cf.
-    # Delegato's 450 GB/s). --d2d-link-width overrides for ablations.
     args.link_width_bits = 256
-    if args.d2d_link_width is None:
-        args.d2d_link_width = 64
     args.enable_custom_route_table = True
-    configure_system_route_helpers(
-        args, args.chi_config, single_die=(args.num_cpus == 4)
-    )
+    configure_system_route_helpers(args, args.chi_config)
 
 
-def _apply_amo_policy(system, args):
-    policy = resolve_amo_policy(
-        args.amo_policy,
-        args.l1d_amo_policy,
-        args.aan_amo_policy,
-        args.hnf_amo_policy,
-    )
-    print(
-        "AMO policy: %s  (L1D=%s, AAN=%s, HN-F=%s)"
-        % (
-            policy.top_policy,
-            policy.l1d_policy,
-            policy.aan_policy,
-            policy.hnf_policy,
-        )
-    )
-
+def _configure_caha_controllers(system, args):
     block_size_bits = int(math.log(args.cacheline_size, 2))
     if (1 << block_size_bits) != args.cacheline_size:
         m5.fatal("--cacheline_size must be a power of 2")
@@ -162,51 +118,46 @@ def _apply_amo_policy(system, args):
         m5.fatal(str(exc))
 
     for cpu in system.cpu:
-        cpu.l1d.l1d_amo_policy = policy.l1d_policy_code
-        cpu.l1d.hnf_amo_policy = policy.hnf_policy_code
-        cpu.l1d.delegato_rt_enabled = policy.delegato_rt_enabled
+        cpu.l1d.l1d_amo_policy = 0
+        cpu.l1d.hnf_amo_policy = 0
         cpu.l1d.cache_block_size_bits = block_size_bits
-        cpu.l1d.delegato_rt_entries = 128
-        cpu.l1d.delegato_rt_assoc = 2
         if hasattr(cpu, "l2"):
-            cpu.l2.hnf_amo_policy = policy.hnf_policy_code
+            cpu.l2.hnf_amo_policy = 0
             cpu.l2.cache_block_size_bits = block_size_bits
 
-    for hnf in system.ruby.hnf:
-        for cntrl in hnf.getAllControllers():
+    for ha in system.ruby.hnf:
+        for cntrl in ha.getAllControllers():
             version = int(cntrl.version)
             if (
                 version >= len(node_id_to_chiplet) or
                 node_id_to_chiplet[version] < 0
             ):
                 m5.fatal(
-                    "custom route node metadata has no HNF Cache version %d",
+                    "custom route node metadata has no HA Cache version %d",
                     version,
                 )
-            cntrl.hnf_amo_policy = policy.hnf_policy_code
-            cntrl.delegato_pt_entries = 128
-            cntrl.delegato_pt_assoc = 2
+            cntrl.hnf_amo_policy = 0
             cntrl.cache_block_size_bits = block_size_bits
             cntrl.hnf_chiplet_id = node_id_to_chiplet[version]
-
-    for aan in getattr(system.ruby, "aan", []):
-        for cntrl in aan.getAllControllers():
-            cntrl.aan_amo_policy = policy.aan_policy_code
-            cntrl.hnf_amo_policy = policy.hnf_policy_code
-            cntrl.cache_block_size_bits = block_size_bits
-            cntrl.aan_bat_entries = (
-                args.aan_bat_entries
-                if args.aan_bat_entries is not None else 256
-            )
-            cntrl.aan_bat_assoc = 2
-            cntrl.aan_bat_lifetime_cycles = (
-                args.aan_bat_lifetime_cycles
-                if args.aan_bat_lifetime_cycles is not None else 5000
-            )
-
-    for hnf in system.ruby.hnf:
-        for cntrl in hnf.getAllControllers():
             cntrl.node_id_to_chiplet = node_id_to_chiplet
+
+    for ca in getattr(system.ruby, "ca", []):
+        for cntrl in ca.getAllControllers():
+            cntrl.hnf_amo_policy = 0
+            cntrl.cache_block_size_bits = block_size_bits
+
+    print(
+        "CA-HA 32-core SE: cpu=%s l1d=%s l2=%s ca_slice=%s "
+        "d2d_lat=%d d2d_bw=%dB"
+        % (
+            args.cpu,
+            args.l1d_size,
+            args.l2_size,
+            args.l3_size,
+            args.d2d_link_latency,
+            args.d2d_link_width,
+        )
+    )
 
 
 def _create_process(args):
@@ -234,7 +185,7 @@ def create(args):
         args.interp_dir = None
 
     system = System(
-        cpu=[cpu_class(cpu_id=i) for i in range(args.num_cpus)],
+        cpu=[cpu_class(cpu_id=i) for i in range(NUM_CPUS)],
         mem_mode=cpu_class.memory_mode(),
         mem_ranges=[AddrRange(start=0x200000000, size=args.mem_size)],
         cache_line_size=args.cacheline_size,
@@ -274,7 +225,7 @@ def create(args):
     for i, cpu in enumerate(system.cpu):
         system.ruby._cpu_ports[i].connectCpuPorts(cpu)
 
-    _apply_amo_policy(system, args)
+    _configure_caha_controllers(system, args)
 
     return system
 
@@ -302,7 +253,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Delegato CHI syscall-emulation workload runner"
+        description="32-core dual-chiplet CA-HA CHI SE workload runner"
     )
     parser.add_argument("--cmd", required=True, help="Path to workload ELF")
     parser.add_argument("--arg", action="append", default=[],
@@ -317,24 +268,19 @@ def main():
     parser.add_argument("--interp-dir", type=str, default=None,
                         help="Host parent directory prepended to ELF interpreter path")
 
-    parser.add_argument("--cpu", choices=list(cpu_types.keys()), default="minor")
+    parser.add_argument("--cpu", choices=list(cpu_types.keys()), default="o3")
     parser.add_argument("--cpu-freq", type=str, default="3GHz")
     parser.add_argument("--sys-clock", type=str, default="1GHz")
     parser.add_argument("--sys-voltage", type=str, default="1.0V")
-    parser.add_argument("-n", "--num-cpus", type=int, default=16)
     parser.add_argument("--heartbeat-insts", type=int, default=0)
 
     parser.add_argument("--mem-type", default="DDR5_4400_4x8",
                         choices=ObjectList.mem_list.get_names())
-    parser.add_argument("--mem-channels", type=int, default=8)
     parser.add_argument("--mem-ranks", type=int, default=None)
     parser.add_argument("--mem-size", type=str, default="8GiB")
     parser.add_argument("--enable-dram-powerdown", action="store_true")
     parser.add_argument("--mem-channels-intlv", type=int, default=0)
 
-    parser.add_argument("--num-dirs", type=int, default=8)
-    parser.add_argument("--num-l2caches", type=int, default=1)
-    parser.add_argument("--num-l3caches", type=int, default=32)
     parser.add_argument("--l1d_size", type=str, default="64KiB")
     parser.add_argument("--l1i_size", type=str, default="64KiB")
     parser.add_argument("--l2_size", type=str, default="1MiB")
@@ -345,10 +291,12 @@ def main():
     parser.add_argument("--l3_assoc", type=int, default=16)
     parser.add_argument("--cacheline_size", type=int, default=64)
 
+    parser.add_argument("--d2d-link-latency", type=int, default=100,
+                        help="Nominal cross-die D2D latency in Ruby cycles (default: 100)")
+    parser.add_argument("--d2d-link-width", type=int, default=64,
+                        help="Cross-die D2D flit width in bytes (default: 64)")
+
     Ruby.define_options(parser)
-
-    add_amo_policy_args(parser)
-
     args = parser.parse_args()
 
     if not os.path.isfile(args.cmd):
@@ -361,8 +309,6 @@ def main():
         parser.error(f"--input not found: {args.input}")
     if args.interp_dir and not os.path.isdir(args.interp_dir):
         parser.error(f"--interp-dir not found: {args.interp_dir}")
-    if args.cpu not in cpu_types:
-        parser.error("--cpu must be timing, minor, hpi, or o3")
 
     _configure_topology(args, parser)
 

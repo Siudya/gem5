@@ -471,6 +471,81 @@ class CHI_HNFController(Base_CHI_Cache_Controller):
         self.unify_repl_TBEs = False
 
 
+class CHI_CAController(Base_CHI_Cache_Controller):
+    """
+    CA: chiplet-local shared cache. Non-home node; downstream points to the
+    global HA list. Uses HNF-style cache policy (mostly inclusive for shared,
+    exclusive for unique).
+    """
+
+    def __init__(self, ruby_system, cache):
+        super().__init__(ruby_system)
+        self.sequencer = NULL
+        self.cache = cache
+        self.prefetcher = NULL
+        self.use_prefetcher = False
+        self.allow_SD = True
+        self.is_HN = False
+        self.enable_DMT = False
+        self.enable_DCT = False
+        self.send_evictions = False
+        self.alloc_on_seq_acc = False
+        self.alloc_on_seq_line_write = False
+        self.alloc_on_readshared = True
+        self.alloc_on_readunique = False   # exclusive for unique (HNF policy)
+        self.alloc_on_readonce = True
+        self.alloc_on_writeback = True
+        self.alloc_on_atomic = False
+        self.dealloc_on_unique = True      # drop CA copy when granting unique upstream
+        self.dealloc_on_shared = False
+        self.dealloc_backinv_unique = False
+        self.dealloc_backinv_shared = False
+        self.number_of_TBEs = 32
+        self.number_of_repl_TBEs = 32
+        self.number_of_snoop_TBEs = 16
+        self.number_of_DVM_TBEs = 1
+        self.number_of_DVM_snoop_TBEs = 1
+        self.unify_repl_TBEs = False
+
+
+class CHI_HAController(Base_CHI_Cache_Controller):
+    """
+    HA: global directory and coherence coordinator. No data cache.
+    is_HN=True; downstream points to the SNF list.
+    """
+
+    def __init__(self, ruby_system, cache, addr_ranges):
+        super().__init__(ruby_system)
+        self.sequencer = NULL
+        self.cache = cache
+        self.prefetcher = NULL
+        self.use_prefetcher = False
+        self.addr_ranges = addr_ranges
+        self.allow_SD = True
+        self.is_HN = True
+        self.enable_DMT = True
+        self.enable_DCT = True
+        self.send_evictions = False
+        # HA carries no data; disable all data allocation
+        self.alloc_on_seq_acc = False
+        self.alloc_on_seq_line_write = False
+        self.alloc_on_readshared = False
+        self.alloc_on_readunique = False
+        self.alloc_on_readonce = False
+        self.alloc_on_writeback = False
+        self.alloc_on_atomic = False
+        self.dealloc_on_unique = True   # spec §3.2.2: drop directory entry when granting Unique
+        self.dealloc_on_shared = False
+        self.dealloc_backinv_unique = False
+        self.dealloc_backinv_shared = False
+        self.number_of_TBEs = 32
+        self.number_of_repl_TBEs = 32
+        self.number_of_snoop_TBEs = 1
+        self.number_of_DVM_TBEs = 1
+        self.number_of_DVM_snoop_TBEs = 1
+        self.unify_repl_TBEs = False
+
+
 class CHI_MNController(CHI_MiscNode_Controller):
     """
     Default parameters for a Misc Node
@@ -873,6 +948,118 @@ class CHI_HNF(CHI_Node):
 
     def getNetworkSideControllers(self):
         return [self._cntrl]
+
+
+class CHI_CA(CHI_Node):
+    """
+    CA node: local shared cache, one per chiplet slice (32 total in dual-chiplet).
+    Non-home; downstream is set to the global HA list by CHI.py.
+    PA[9:6] selects the slice, so the data array uses start_index_bit=10.
+    """
+
+    class NoC_Params(CHI_Node.NoC_Params):
+        pass
+
+    # CA slice-select: PA[9:6] (4 bits, 16 slices per chiplet). Each CA
+    # advertises only its own slice range to prevent downstreamAddrMap collisions.
+    _CA_MASK_BITS = (6, 7, 8, 9)
+
+    def __init__(self, ca_idx, ruby_system, cache_type, sys_mem_ranges):
+        super().__init__(ruby_system)
+        # Skip PA[9:6] (the slice-select bits) in set-index computation
+        ca_cache = cache_type(start_index_bit=10, is_icache=False)
+        self._cntrl = CHI_CAController(ruby_system, ca_cache)
+
+        # ca_idx mod 16 gives the slice within the chiplet; die-0 and die-1 CAs
+        # of the same slice are reached via separate per-die downstream lists.
+        slice_id = ca_idx % 16
+        addr_ranges = []
+        for r in sys_mem_ranges:
+            addr_ranges.append(
+                AddrRange(
+                    r.start,
+                    size=r.size(),
+                    masks=[1 << bit for bit in self._CA_MASK_BITS],
+                    intlvMatch=slice_id,
+                )
+            )
+        self._cntrl.addr_ranges = addr_ranges
+
+        self.cntrl = self._cntrl
+        self.connectController(self._cntrl)
+
+    def getAllControllers(self):
+        return [self._cntrl]
+
+    def getNetworkSideControllers(self):
+        return [self._cntrl]
+
+    @classmethod
+    def generate(cls, options, ruby_system, cpus):
+        router_list = getattr(cls.NoC_Params, "router_list", None) or []
+        num_ca = getattr(cls.NoC_Params, "num_nodes", len(router_list))
+
+        class _CACache(RubyCache):
+            dataAccessLatency = 10
+            tagAccessLatency = 2
+            size = options.l3_size
+            assoc = options.l3_assoc
+
+        sys_mem_ranges = getattr(cls, "_sys_mem_ranges", None)
+        if sys_mem_ranges is None:
+            m5.fatal(
+                "CHI_CA.createAddrRanges must be called before CHI_CA.generate"
+            )
+
+        return [
+            cls(i, ruby_system, _CACache, sys_mem_ranges)
+            for i in range(num_ca)
+        ]
+
+    @classmethod
+    def createAddrRanges(cls, sys_mem_ranges, cache_line_size, unused=None):
+        # Exclude boot ROM; CA's downstream (HA) only covers main memory.
+        MAIN_MEM_BASE = 0x200000000
+        cls._sys_mem_ranges = [
+            r for r in sys_mem_ranges if int(r.start) >= MAIN_MEM_BASE
+        ]
+
+
+class CHI_HA(CHI_HNF):
+    """
+    HA node: global directory and coherence coordinator, no data cache.
+    Inherits HNF address-range management. Uses CHI_HAController.
+    """
+
+    # Separate addr-range dict from CHI_HNF
+    _addr_ranges = {}
+
+    def __init__(self, ha_idx, ruby_system, parent):
+        # Bypass CHI_HNF.__init__ (which creates CHI_HNFController); call
+        # CHI_Node.__init__ directly and build CHI_HAController instead.
+        CHI_Node.__init__(self, ruby_system)
+
+        addr_ranges, intlvHighBit = self.getAddrRanges(ha_idx)
+        assert len(addr_ranges) >= 1
+
+        class _HADummyCache(RubyCache):
+            dataAccessLatency = 0
+            tagAccessLatency = 2
+            # Smallest legal cache: 2 sets, never allocated (all alloc_on_* False).
+            size = "128B"
+            assoc = 1
+            block_size = "64B"
+            start_index_bit = 11
+
+        ll_cache = _HADummyCache()
+        self._cntrl = CHI_HAController(ruby_system, ll_cache, addr_ranges)
+
+        if parent is None:
+            self.cntrl = self._cntrl
+        else:
+            parent.cntrl = self._cntrl
+
+        self.connectController(self._cntrl)
 
 
 class CHI_MN(CHI_Node):

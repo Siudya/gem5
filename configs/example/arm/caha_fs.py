@@ -25,21 +25,16 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 """
-Delegato dual-chiplet full-system ARM simulation script.
+Dual-chiplet 32-core CA-HA full-system ARM simulation script.
 
-Topology: 4×12 CustomMesh, 2 chiplets with D2D links.
-Default parameters match the Delegato paper (MICRO '25, Table 3).
+Topology: locked to 2-die 32-core 4x12 CustomMesh (ca_ha_4x12.py) with
+chiplet-local Caching Agents (CA), cacheless global Home Agents (HA), and
+4 bidirectional Die-to-Die (D2D) links.
 
 Modes of operation:
-  Linux FS:     gem5.opt delegato_fs.py --kernel <Image> --initrd <cpio.gz> --cpu <timing|minor|hpi|o3>
-                With --cpu timing, boot and run on TimingSimpleCPU.  With any
-                other CPU, boot Linux on ArmV8KvmCPU, switch to the target CPU
-                at workload ROI, reset stats, and continue.
-  Bare-metal:   gem5.opt delegato_fs.py --bare-metal <elf> --cpu timing
-                Boot bare-metal ELF directly (no Linux kernel).  The ELF
-                must be linked at 0x80080000 (VExpress physical RAM + 512K).
-                Uses boot_v2.arm64 bootloader for DTB passing and spin-table
-                secondary CPU boot.
+  Linux FS:     gem5.opt caha_fs.py --kernel <vmlinux> --initrd <cpio.gz> --cpu <timing|minor|hpi|o3>
+  Restore:      gem5.opt caha_fs.py --kernel <vmlinux> --initrd <cpio.gz> --restore <cpt_dir> --cpu o3
+  Bare-metal:   gem5.opt caha_fs.py --bare-metal <elf> --cpu timing
 """
 
 import argparse
@@ -70,46 +65,40 @@ from common.cores.arm import (
     O3_ARM_v7a,
 )
 from ruby import Ruby
-from amo_policy import (
-    add_amo_policy_args,
-    apply_ablation_overrides,
-    resolve_amo_policy,
-)
-from delegato_routing_helper import (
+from caha_routing_helper import (
     cache_chiplet_map_from_route_nodes,
     configure_system_route_helpers,
 )
 
 
-# ─── O3 CPU tuned to Delegato paper Table 3 ─────────────────────────────
+NUM_CPUS = 32
+NUM_CA_HA_SLICES = 32
+NUM_MEM_CHANNELS = 8
+NOC_CONFIG_NAME = "ca_ha_4x12.py"
 
-class DelegatoO3CPU(O3_ARM_v7a.O3_ARM_v7a_3):
-    """O3 CPU configuration matching Delegato paper Table 3."""
 
-    # Pipeline width (Table 3: fetch/decode/commit = 8)
+class CAHAO3CPU(O3_ARM_v7a.O3_ARM_v7a_3):
+    """8-wide server-class ARM O3 CPU configuration."""
+
     fetchWidth = 8
     decodeWidth = 8
     renameWidth = 8
     commitWidth = 8
     squashWidth = 8
 
-    # Dispatch/Issue width (Table 3: 13)
     dispatchWidth = 13
     issueWidth = 13
     wbWidth = 13
 
-    # ROB and queue sizes (Table 3)
     numROBEntries = 224
     LQEntries = 76
     SQEntries = 58
 
-    # Scale IQ and physical registers for wider pipeline
     numIQEntries = 97
     numPhysIntRegs = 280
     numPhysFloatRegs = 256
     numPhysVecRegs = 256
 
-    # Wider fetch buffer for 8-wide fetch
     fetchBufferSize = 64
 
 
@@ -117,7 +106,7 @@ cpu_types = {
     "timing": TimingSimpleCPU,
     "minor": MinorCPU,
     "hpi": HPI.HPI,
-    "o3": DelegatoO3CPU,
+    "o3": CAHAO3CPU,
 }
 
 
@@ -187,27 +176,23 @@ def _configure_kvm(system, cpus, target_cpus):
     system.kvm_vm = KvmVM()
     system.release = ArmDefaultRelease.for_kvm()
     system._have_psci = True
-    system.kvm_affinity_fold_16 = len(cpus) > 16
+    system.kvm_affinity_fold_16 = True
 
     for idx, cpu in enumerate(cpus):
         cpu.usePerf = False
-        if system.kvm_affinity_fold_16:
-            cpu.socket_id = int(cpu.cpu_id) // 16
-        if len(cpus) > 1:
-            for obj in cpu.descendants():
-                obj.eventq_index = 0
-            cpu.eventq_index = idx + 1
+        cpu.socket_id = int(cpu.cpu_id) // 16
+        for obj in cpu.descendants():
+            obj.eventq_index = 0
+        cpu.eventq_index = idx + 1
 
-    if system.kvm_affinity_fold_16:
-        for cpu in target_cpus:
-            cpu.socket_id = int(cpu.cpu_id) // 16
+    for cpu in target_cpus:
+        cpu.socket_id = int(cpu.cpu_id) // 16
 
 
 def _configure_cpu_affinity(system, cpus):
-    system.kvm_affinity_fold_16 = len(cpus) > 16
-    if system.kvm_affinity_fold_16:
-        for cpu in cpus:
-            cpu.socket_id = int(cpu.cpu_id) // 16
+    system.kvm_affinity_fold_16 = True
+    for cpu in cpus:
+        cpu.socket_id = int(cpu.cpu_id) // 16
 
 
 def _configure_kvm_quantum(root):
@@ -270,10 +255,8 @@ def _uses_restore(args):
     return bool(getattr(args, "restore", None))
 
 
-# ─── System creation ─────────────────────────────────────────────────────
-
 def create(args):
-    """Create and configure the system."""
+    """Create and configure the 32-core dual-chiplet CA-HA system."""
 
     target_cpu_class = cpu_types[args.cpu]
     use_switch_boot = _uses_switch_boot(args)
@@ -284,7 +267,6 @@ def create(args):
     mem_mode = boot_cpu_class.memory_mode()
     platform = _make_platform(_is_kvm_cpu(boot_cpu_class))
 
-    # Bare-metal vs Linux workload
     if args.bare_metal:
         system = devices.ArmRubySystem(
             args.mem_size,
@@ -302,14 +284,10 @@ def create(args):
 
     system.mem_ranges = [AddrRange(start=0x200000000, size=args.mem_size)]
 
-    # The stable checkpoint/restore CPU names are system.cpu_cluster.cpus*.
-    # In KVM boot mode these are the target CPUs, initially switched out.
-    cluster_sizes = [args.num_cpus]
-
     system.cpu_cluster = [
         devices.ArmCpuCluster(
             system,
-            cluster_cpus,
+            NUM_CPUS,
             args.cpu_freq,
             "1.0V",
             target_cpu_class,
@@ -317,7 +295,6 @@ def create(args):
             None,  # L1D handled by Ruby/CHI
             None,  # L2 handled by Ruby/CHI
         )
-        for cluster_cpus in cluster_sizes
     ]
 
     if use_switch_boot:
@@ -325,7 +302,6 @@ def create(args):
 
     _set_cpu_heartbeat(system, args.heartbeat_insts)
 
-    # PCI VirtIO block device (optional, for disk image)
     if args.disk_image:
         image = CowDiskImage()
         image.child.image_file = args.disk_image
@@ -333,11 +309,7 @@ def create(args):
         for dev in system.pci_devices:
             system.attach_pci(dev)
 
-    # Configure Ruby/CHI
-    cpus = []
-    for cluster in system.cpu_cluster:
-        for cpu in cluster.cpus:
-            cpus.append(cpu)
+    cpus = _get_target_cpus(system)
 
     if use_switch_boot:
         boot_cpus = _make_boot_cpus(
@@ -366,6 +338,12 @@ def create(args):
         args.skip_ruby_cache_checkpoint_flush
     )
 
+    if args.deadlock_threshold:
+        for port in system.ruby._cpu_ports:
+            port.deadlock_threshold = args.deadlock_threshold
+        print("Sequencer deadlock_threshold = %d cycles"
+              % args.deadlock_threshold)
+
     if _is_kvm_cpu(boot_cpu_class):
         _configure_kvm(system, boot_cpus, cpus)
     else:
@@ -377,67 +355,54 @@ def create(args):
     if (1 << block_size_bits) != args.cacheline_size:
         m5.fatal("--cacheline_size must be a power of 2")
 
-    policy = resolve_amo_policy(
-        args.amo_policy,
-        args.l1d_amo_policy,
-        args.aan_amo_policy,
-        args.hnf_amo_policy,
-    )
-    print("AMO policy: %s  (L1D=%s, AAN=%s, HN-F=%s)"
-          % (policy.top_policy, policy.l1d_policy,
-             policy.aan_policy, policy.hnf_policy))
-
     try:
         node_id_to_chiplet = cache_chiplet_map_from_route_nodes(system.ruby)
     except ValueError as exc:
         m5.fatal(str(exc))
 
+    # Standard L1D-near execution (all-near): L1D resolves atomics locally via
+    # normal ReadUnique coherence through L2 -> CA -> HA.
     for cpu in cpus:
-        cpu.l1d.l1d_amo_policy = policy.l1d_policy_code
-        cpu.l1d.hnf_amo_policy = policy.hnf_policy_code
-        cpu.l1d.delegato_rt_enabled = policy.delegato_rt_enabled
+        cpu.l1d.l1d_amo_policy = 0
+        cpu.l1d.hnf_amo_policy = 0
         cpu.l1d.cache_block_size_bits = block_size_bits
-        cpu.l1d.delegato_rt_entries = 128
-        cpu.l1d.delegato_rt_assoc = 2
         if hasattr(cpu, "l2"):
-            cpu.l2.hnf_amo_policy = policy.hnf_policy_code
+            cpu.l2.hnf_amo_policy = 0
             cpu.l2.cache_block_size_bits = block_size_bits
 
-    for hnf in system.ruby.hnf:
-        for cntrl in hnf.getAllControllers():
+    for ha in system.ruby.hnf:
+        for cntrl in ha.getAllControllers():
             version = int(cntrl.version)
             if (
                 version >= len(node_id_to_chiplet) or
                 node_id_to_chiplet[version] < 0
             ):
                 m5.fatal(
-                    "custom route node metadata has no HNF Cache version %d",
+                    "custom route node metadata has no HA Cache version %d",
                     version,
                 )
-            cntrl.hnf_amo_policy = policy.hnf_policy_code
-            cntrl.delegato_pt_entries = 128
-            cntrl.delegato_pt_assoc = 2
+            cntrl.hnf_amo_policy = 0
             cntrl.cache_block_size_bits = block_size_bits
             cntrl.hnf_chiplet_id = node_id_to_chiplet[version]
-
-    for aan in getattr(system.ruby, "aan", []):
-        for cntrl in aan.getAllControllers():
-            cntrl.aan_amo_policy = policy.aan_policy_code
-            cntrl.hnf_amo_policy = policy.hnf_policy_code
-            cntrl.cache_block_size_bits = block_size_bits
-            cntrl.aan_bat_entries = (
-                args.aan_bat_entries
-                if args.aan_bat_entries is not None else 256
-            )
-            cntrl.aan_bat_assoc = 2
-            cntrl.aan_bat_lifetime_cycles = (
-                args.aan_bat_lifetime_cycles
-                if args.aan_bat_lifetime_cycles is not None else 5000
-            )
-
-    for hnf in system.ruby.hnf:
-        for cntrl in hnf.getAllControllers():
             cntrl.node_id_to_chiplet = node_id_to_chiplet
+
+    for ca in getattr(system.ruby, "ca", []):
+        for cntrl in ca.getAllControllers():
+            cntrl.hnf_amo_policy = 0
+            cntrl.cache_block_size_bits = block_size_bits
+
+    print(
+        "CA-HA 32-core FS: cpu=%s l1d=%s l2=%s ca_slice=%s "
+        "d2d_lat=%d d2d_bw=%dB"
+        % (
+            args.cpu,
+            args.l1d_size,
+            args.l2_size,
+            args.l3_size,
+            args.d2d_link_latency,
+            args.d2d_link_width,
+        )
+    )
 
     system.ruby.clk_domain = SrcClockDomain(
         clock=args.ruby_clock, voltage_domain=system.voltage_domain
@@ -454,8 +419,6 @@ def create(args):
             system.workload, system.mem_ranges[0].start
         )
 
-    # Keep the guest serial console in a dedicated outdir file so xmake can
-    # tail it deterministically while still allowing interactive m5term use.
     system.terminal.outfile = "file"
 
     if args.dtb:
@@ -467,11 +430,9 @@ def create(args):
         system.generateDtb(system.workload.dtb_filename)
 
     if not args.bare_metal:
-        # initrd support
         if args.initrd:
             system.workload.initrd_filename = args.initrd
 
-        # Kernel command line
         kernel_cmd = [
             "earlycon=pl011,0x1c090000",
             "console=ttyAMA0",
@@ -495,13 +456,22 @@ def create(args):
     return system
 
 
-# ─── Simulation loop ─────────────────────────────────────────────────────
-
 def run(args, root):
     roi_switched = False
+    slice_deadline = None
+    if args.max_ticks and _uses_restore(args):
+        slice_deadline = m5.curTick() + args.max_ticks
+        print("Slice tick limit armed at restore: %d ticks" % args.max_ticks)
 
     while True:
-        event = m5.simulate()
+        if slice_deadline is not None and m5.curTick() >= slice_deadline:
+            print(f"Slice tick limit reached @ tick {m5.curTick()}")
+            break
+
+        if slice_deadline is not None:
+            event = m5.simulate(slice_deadline - m5.curTick())
+        else:
+            event = m5.simulate()
         exit_msg = event.getCause()
 
         if exit_msg == "checkpoint":
@@ -517,32 +487,30 @@ def run(args, root):
                 sys.exit(0)
             m5.stats.reset()
             print("Stats reset after ROI CPU switch @ tick %d" % m5.curTick())
+            if args.max_ticks:
+                slice_deadline = m5.curTick() + args.max_ticks
             continue
 
         if exit_msg == "m5_exit instruction encountered":
             print(f"Simulation complete @ tick {m5.curTick()}")
             break
 
-        else:
-            print(f"{exit_msg} @ tick {m5.curTick()}")
-            break
+        print(f"{exit_msg} @ tick {m5.curTick()}")
+        break
 
     sys.exit(event.getCode())
 
 
-# ─── Main ─────────────────────────────────────────────────────────────────
-
 def main():
     parser = argparse.ArgumentParser(
-        description="Delegato dual-chiplet FS simulation"
+        description="32-core dual-chiplet CA-HA ARM full-system simulation"
     )
 
     # System
     parser.add_argument("--kernel", type=str, default=None,
-                        help="Path to kernel Image (required unless --bare-metal)")
+                        help="Path to kernel vmlinux (required unless --bare-metal)")
     parser.add_argument("--bare-metal", type=str, default=None,
-                        help="Path to bare-metal ELF (linked at 0x80080000). "
-                             "Mutually exclusive with --kernel/--initrd.")
+                        help="Path to bare-metal ELF (linked at 0x80080000)")
     parser.add_argument("--initrd", type=str, default=None,
                         help="Path to initrd/initramfs (cpio.gz)")
     parser.add_argument("--disk-image", type=str, default=None,
@@ -552,22 +520,23 @@ def main():
     parser.add_argument("--root-device", type=str, default="/dev/vda1",
                         help="Root device for disk image")
 
-    # CPU
+    # CPU (locked to 32 cores across 2 dies)
     parser.add_argument("--cpu", choices=list(cpu_types.keys()),
-                        default="o3",
-                        help="CPU model (default: o3)")
+                        default="o3", help="CPU model (default: o3)")
     parser.add_argument("--cpu-freq", type=str, default="3GHz",
                         help="CPU frequency (default: 3GHz)")
-    parser.add_argument("-n", "--num-cpus", type=int, default=16,
-                        help="Number of CPUs: 4, 16, or 32 (default: 16)")
     parser.add_argument("--heartbeat-insts", type=int, default=0,
-                        help="Print a per-core heartbeat every N committed "
+                        help="Print per-core heartbeat every N committed "
                              "instructions on timing/o3 CPUs; 0 disables")
     parser.add_argument("--checkpoint-at-switch", type=str, default=None,
                         help="Save a checkpoint immediately after KVM-to-CPU "
                              "switch and exit.")
     parser.add_argument("--restore", type=str, default=None,
                         help="Restore from a checkpoint directory.")
+    parser.add_argument("--max-ticks", type=int, default=None,
+                        help="Stop after this many ticks past ROI/restore.")
+    parser.add_argument("--deadlock-threshold", type=int, default=None,
+                        help="Sequencer deadlock threshold in Ruby cycles.")
     parser.add_argument("--skip-ruby-cache-checkpoint-flush",
                         action="store_true",
                         help="For checkpoint-at-switch only: serialize Ruby "
@@ -577,39 +546,33 @@ def main():
     parser.add_argument("--mem-type", default="DDR5_4400_4x8",
                         choices=ObjectList.mem_list.get_names(),
                         help="Memory type (default: DDR5_4400_4x8)")
-    parser.add_argument("--mem-channels", type=int, default=8,
-                        help="Memory channels (default: 8)")
     parser.add_argument("--mem-ranks", type=int, default=None)
     parser.add_argument("--mem-size", type=str, default="8GiB",
                         help="Physical memory size (default: 8GiB)")
     parser.add_argument("--enable-dram-powerdown", action="store_true")
     parser.add_argument("--mem-channels-intlv", type=int, default=0)
 
-    # Cache (CHI defaults matching Delegato paper Table 3)
-    parser.add_argument("--num-dirs", type=int, default=8,
-                        help="Number of memory controllers (default: 8)")
-    parser.add_argument("--num-l2caches", type=int, default=1)
-    parser.add_argument("--num-l3caches", type=int, default=32,
-                        help="Number of L3/HNF slices (default: 32)")
+    # Cache
     parser.add_argument("--l1d_size", type=str, default="64KiB")
     parser.add_argument("--l1i_size", type=str, default="64KiB")
     parser.add_argument("--l2_size", type=str, default="1MiB")
-    parser.add_argument("--l3_size", type=str, default="1MiB")
+    parser.add_argument("--l3_size", type=str, default="1MiB",
+                        help="Per-slice CA cache size (16 slices/die)")
     parser.add_argument("--l1d_assoc", type=int, default=4)
     parser.add_argument("--l1i_assoc", type=int, default=4)
     parser.add_argument("--l2_assoc", type=int, default=8)
     parser.add_argument("--l3_assoc", type=int, default=16)
     parser.add_argument("--cacheline_size", type=int, default=64)
 
-    # Ruby/Network
+    # D2D interconnect
+    parser.add_argument("--d2d-link-latency", type=int, default=100,
+                        help="Nominal cross-die D2D latency in Ruby cycles (default: 100)")
+    parser.add_argument("--d2d-link-width", type=int, default=64,
+                        help="Cross-die D2D flit width in bytes (default: 64)")
+
     Ruby.define_options(parser)
-
-    # AMO policy
-    add_amo_policy_args(parser)
-
     args = parser.parse_args()
 
-    # Argument validation
     if args.bare_metal:
         if args.kernel:
             parser.error("--bare-metal and --kernel are mutually exclusive")
@@ -618,62 +581,31 @@ def main():
     elif not args.kernel:
         parser.error("--kernel is required (unless --bare-metal is specified)")
 
-    # Force topology and CHI config for Delegato
-    # Explicit dispatch: 4 => 2x4, 16 => 4x8, 32 => 4x12
-    if args.num_cpus not in (4, 16, 32):
-        parser.error("--num-cpus only supports 4, 16, or 32")
     if args.heartbeat_insts < 0:
         parser.error("--heartbeat-insts must be a non-negative integer")
     if args.skip_ruby_cache_checkpoint_flush and not args.checkpoint_at_switch:
         parser.error("--skip-ruby-cache-checkpoint-flush requires "
                      "--checkpoint-at-switch")
-    apply_ablation_overrides(args)
-    policy = resolve_amo_policy(
-        args.amo_policy,
-        args.l1d_amo_policy,
-        args.aan_amo_policy,
-        args.hnf_amo_policy,
-    )
-    if policy.aan_policy != "bypass" and args.num_cpus not in (16, 32):
-        parser.error(
-            "AAN policies require --num-cpus 16 or 32 because AAN nodes are "
-            "only defined in delegato_4x8.py and delegato_4x12.py"
-        )
-    if args.num_cpus == 4:
-        noc_name = "delegato_single_2x4.py"
-        args.num_l3caches = 4
-        args.num_dirs = 2
-        args.mem_channels = 2
-        print("Using single-die 2x4 mesh (4-core fast-test config)")
-    elif args.num_cpus == 16:
-        noc_name = "delegato_4x8.py"
-        args.num_l3caches = 16
-        args.num_dirs = 8
-        args.mem_channels = 8
-        print("Using dual-chiplet 4x8 mesh (16-core default config)")
-    else:  # args.num_cpus == 32
-        noc_name = "delegato_4x12.py"
-        args.num_l3caches = 32
-        args.num_dirs = 8
-        args.mem_channels = 8
-        print("Using dual-chiplet 4x12 mesh (32-core full config)")
+    if args.d2d_link_latency < 1:
+        parser.error("--d2d-link-latency must be >= 1")
+    if args.d2d_link_width < 1:
+        parser.error("--d2d-link-width must be >= 1")
 
-    noc_config = os.path.join(
-        os.path.dirname(__file__), "..", "noc_config", noc_name
-    )
+    # Lock to 2-die 32-core CA-HA 4x12 mesh
+    args.num_cpus = NUM_CPUS
+    args.num_l2caches = 1
+    args.num_l3caches = NUM_CA_HA_SLICES
+    args.num_dirs = NUM_MEM_CHANNELS
+    args.mem_channels = NUM_MEM_CHANNELS
     args.topology = "CustomMesh"
-    args.chi_config = noc_config
+    args.chi_config = os.path.join(
+        os.path.dirname(__file__), "..", "noc_config", NOC_CONFIG_NAME
+    )
     args.network = "garnet"
     args.ruby_clock = "2GHz"
-    # Keep in sync with delegato_se.py: 32B intra-chiplet flits, D2D links
-    # widened via SerDes bridges (default 64B; --d2d-link-width overrides).
     args.link_width_bits = 256
-    if args.d2d_link_width is None:
-        args.d2d_link_width = 64
     args.enable_custom_route_table = True
-    configure_system_route_helpers(
-        args, args.chi_config, single_die=(args.num_cpus == 4)
-    )
+    configure_system_route_helpers(args, args.chi_config)
 
     root = Root(full_system=True)
     root.system = create(args)

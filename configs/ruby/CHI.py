@@ -115,6 +115,8 @@ def create_system(
     CHI_RNI_DMA = chi_defs.CHI_RNI_DMA
     CHI_RNI_IO = chi_defs.CHI_RNI_IO
     CHI_AAN = getattr(chi_defs, "CHI_AAN", None)
+    CHI_CA = getattr(chi_defs, "CHI_CA", None)
+    CHI_HA = getattr(chi_defs, "CHI_HA", None)
 
     class HNFCache(RubyCache):
         dataAccessLatency = 10
@@ -131,6 +133,7 @@ def create_system(
     network_nodes = []
     network_cntrls = []
     hnf_dests = []
+    ca_dests = []
     all_cntrls = []
 
     # Creates on RNF per cpu with priv l2 caches
@@ -175,33 +178,79 @@ def create_system(
         sysranges.append(m.range)
 
     hnf_list = [i for i in range(options.num_l3caches)]
-    if getattr(options, "enable_custom_route_table", False):
-        create_hnf_ranges = getattr(options, "_create_custom_hnf_ranges",
-                                    None)
-        if create_hnf_ranges is None:
-            m5.fatal(
-                "--enable-custom-route-table requires the caller to install "
-                "custom route helper callbacks"
-            )
-        create_hnf_ranges(CHI_HNF, sysranges, hnf_list)
-    else:
-        CHI_HNF.createAddrRanges(
-            sysranges, system.cache_line_size.value, hnf_list
-        )
-    ruby_system.hnf = [
-        CHI_HNF(i, ruby_system, HNFCache, None)
-        for i in range(options.num_l3caches)
-    ]
 
-    for hnf in ruby_system.hnf:
-        network_nodes.append(hnf)
-        network_cntrls.extend(hnf.getNetworkSideControllers())
-        assert hnf.getAllControllers() == hnf.getNetworkSideControllers()
-        all_cntrls.extend(hnf.getAllControllers())
-        hnf_dests.extend(hnf.getAllControllers())
+    # CA/HA: when both CHI_CA and CHI_HA exist, use the split topology;
+    # otherwise fall back to the legacy monolithic HNF path.
+    _use_ca_ha = getattr(chi_defs, "CA_HA_SPLIT", False)
+
+    if _use_ca_ha:
+        # HA holds the address ranges (global home); CA nodes are local.
+        if getattr(options, "enable_custom_route_table", False):
+            create_hnf_ranges = getattr(options, "_create_custom_hnf_ranges",
+                                        None)
+            if create_hnf_ranges is None:
+                m5.fatal(
+                    "--enable-custom-route-table requires the caller to "
+                    "install custom route helper callbacks"
+                )
+            create_hnf_ranges(CHI_HA, sysranges, hnf_list)
+        else:
+            CHI_HA.createAddrRanges(
+                sysranges, system.cache_line_size.value, hnf_list
+            )
+        ruby_system.hnf = [
+            CHI_HA(i, ruby_system, None)
+            for i in range(options.num_l3caches)
+        ]
+        for ha in ruby_system.hnf:
+            network_nodes.append(ha)
+            network_cntrls.extend(ha.getNetworkSideControllers())
+            assert ha.getAllControllers() == ha.getNetworkSideControllers()
+            all_cntrls.extend(ha.getAllControllers())
+            hnf_dests.extend(ha.getAllControllers())
+
+        # CA nodes: one per chiplet slice (same count as HA).
+        # Each CA advertises only its PA[9:6] slice range; without this the
+        # Ruby downstreamAddrMap sees all 32 CAs on the full address space
+        # and fatals with "mapped to multiple machines of the same type".
+        CHI_CA.createAddrRanges(
+            sysranges, system.cache_line_size.value, None
+        )
+        ca_cb = getattr(system, "_ca_gen", CHI_CA.generate)
+        ca_nodes = ca_cb(options, ruby_system, cpus)
+        ruby_system.ca = ca_nodes
+        for ca in ca_nodes:
+            network_nodes.append(ca)
+            network_cntrls.extend(ca.getNetworkSideControllers())
+            all_cntrls.extend(ca.getAllControllers())
+            ca_dests.extend(ca.getAllControllers())
+    else:
+        if getattr(options, "enable_custom_route_table", False):
+            create_hnf_ranges = getattr(options, "_create_custom_hnf_ranges",
+                                        None)
+            if create_hnf_ranges is None:
+                m5.fatal(
+                    "--enable-custom-route-table requires the caller to "
+                    "install custom route helper callbacks"
+                )
+            create_hnf_ranges(CHI_HNF, sysranges, hnf_list)
+        else:
+            CHI_HNF.createAddrRanges(
+                sysranges, system.cache_line_size.value, hnf_list
+            )
+        ruby_system.hnf = [
+            CHI_HNF(i, ruby_system, HNFCache, None)
+            for i in range(options.num_l3caches)
+        ]
+        for hnf in ruby_system.hnf:
+            network_nodes.append(hnf)
+            network_cntrls.extend(hnf.getNetworkSideControllers())
+            assert hnf.getAllControllers() == hnf.getNetworkSideControllers()
+            all_cntrls.extend(hnf.getAllControllers())
+            hnf_dests.extend(hnf.getAllControllers())
 
     aan_nodes = []
-    if CHI_AAN is not None:
+    if not _use_ca_ha and CHI_AAN is not None:
         aan_cb = getattr(system, "_aan_gen", CHI_AAN.generate)
         aan_nodes = aan_cb(options, ruby_system, cpus)
         if aan_nodes:
@@ -254,18 +303,44 @@ def create_system(
         network_cntrls.extend(ruby_system.io_rni.getNetworkSideControllers())
         all_cntrls.extend(ruby_system.io_rni.getAllControllers())
 
-    # Assign downstream destinations
-    for rnf in ruby_system.rnf:
-        rnf.setDownstream(hnf_dests)
+    # Assign downstream destinations.
+    # CA/HA: RNF routes to chiplet-local CAs (die 0: indices [0, n//2), die 1: [n//2, n)).
+    if _use_ca_ha:
+        n_ca = len(ca_dests)
+        n_cpus = options.num_cpus
+        ca_dests_die = [
+            ca_dests[:n_ca // 2],
+            ca_dests[n_ca // 2:],
+        ]
+        for rnf in ruby_system.rnf:
+            # Each RNF wraps exactly one cpu; get its cpu_id to find chiplet.
+            cpu_id = rnf.getCpus()[0].cpu_id
+            die = 0 if cpu_id < n_cpus // 2 else 1
+            rnf.setDownstream(ca_dests_die[die])
+    else:
+        for rnf in ruby_system.rnf:
+            rnf.setDownstream(hnf_dests)
     if len(dma_ports) > 0:
         for rni in ruby_system.dma_rni:
-            rni.setDownstream(hnf_dests)
+            # DMA sits on chiplet 0; restrict to die-0 CAs to avoid same-slice
+            # address-range collision between die-0 and die-1 CA controllers.
+            rni.setDownstream(
+                ca_dests_die[0] if _use_ca_ha else hnf_dests
+            )
     if full_system:
-        ruby_system.io_rni.setDownstream(hnf_dests)
+        ruby_system.io_rni.setDownstream(
+            ca_dests_die[0] if _use_ca_ha else hnf_dests
+        )
     for aan in aan_nodes:
         aan.setDownstream(hnf_dests)
-    for hnf in ruby_system.hnf:
-        hnf.setDownstream(mem_dests)
+    if _use_ca_ha:
+        for ca in ruby_system.ca:
+            ca.setDownstream(hnf_dests)
+        for ha in ruby_system.hnf:
+            ha.setDownstream(mem_dests)
+    else:
+        for hnf in ruby_system.hnf:
+            hnf.setDownstream(mem_dests)
 
     if getattr(options, "enable_custom_route_table", False):
         configure_routes = getattr(options, "_configure_custom_route_table",

@@ -264,6 +264,7 @@ class CustomMesh(SimpleTopology):
         # classify nodes into different types
         rnf_nodes = []
         hnf_nodes = []
+        ca_nodes = []
         aan_nodes = []
         mn_nodes = []
         mem_nodes = []
@@ -275,6 +276,7 @@ class CustomMesh(SimpleTopology):
         # the same base type.
         rnf_params = None
         hnf_params = None
+        ca_params = None
         aan_params = None
         mn_params = None
         mem_params = None
@@ -293,6 +295,9 @@ class CustomMesh(SimpleTopology):
             elif isinstance(n, CHI.CHI_HNF):
                 hnf_nodes.append(n)
                 hnf_params = check_same(type(n).NoC_Params, hnf_params)
+            elif getattr(CHI, "CHI_CA", None) and isinstance(n, CHI.CHI_CA):
+                ca_nodes.append(n)
+                ca_params = check_same(type(n).NoC_Params, ca_params)
             elif isinstance(n, CHI.CHI_AAN):
                 aan_nodes.append(n)
                 aan_params = check_same(type(n).NoC_Params, aan_params)
@@ -348,8 +353,11 @@ class CustomMesh(SimpleTopology):
         # Place CHI_RNF on the mesh
         self.distributeNodes(rnf_params, rnf_nodes)
 
-        # Place CHI_HNF on the mesh
+        # Place CHI_HNF (or CHI_HA in CA/HA split) on the mesh
         self.distributeNodes(hnf_params, hnf_nodes)
+
+        # Place CHI_CA (CA/HA split only) on the mesh
+        self.distributeNodes(ca_params, ca_nodes)
 
         # Place CHI_AAN on the mesh
         self.distributeNodes(aan_params, aan_nodes)

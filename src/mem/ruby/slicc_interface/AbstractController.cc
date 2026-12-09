@@ -484,9 +484,13 @@ const
         }
 
         if (dst_role == "HNF") {
+            // CA (chiplet-local shared cache) is also allowed: in the CA/HA
+            // split the global home role is still registered under "HNF", and
+            // the CA reaches it for normal permission/data fetches.
             fatal_if(src_role != "RNF" &&
-                     src_role != "AAN" && src_role != "RNI",
-                     "%s: only RNF/AAN/RNI may route downstream to HNF "
+                     src_role != "AAN" && src_role != "RNI" &&
+                     src_role != "CA",
+                     "%s: only RNF/AAN/RNI/CA may route downstream to HNF "
                      "(src=%s addr=%#llx)\n",
                      name(), src_role, addr);
             return m_ruby_system->routeAddressToMachine("HNF", addr);
