@@ -4140,12 +4140,17 @@ action(Send_RespSepData, desc="") {
 action(Send_CompI, desc="") {
   assert(is_valid(tbe));
 
+  bool is_stale_resp := false;
   if (!isStashReqType(tbe.reqType)) {
-    // Used to ack Evict request
-    assert(tbe.dir_sharers.isElement(tbe.requestor));
-    assert((tbe.dir_ownerExists == false) || (tbe.dir_owner != tbe.requestor));
-
-    tbe.dir_sharers.remove(tbe.requestor);
+    // Used to ack Evict request. A nested snoop during BUSY_INTR (waiting on
+    // downstream SendEvict -> Comp_I) may have already invalidated the upstream
+    // requestor and cleared it from dir_sharers; treat the response as stale.
+    if (tbe.dir_sharers.isElement(tbe.requestor)) {
+      assert((tbe.dir_ownerExists == false) || (tbe.dir_owner != tbe.requestor));
+      tbe.dir_sharers.remove(tbe.requestor);
+    } else {
+      is_stale_resp := true;
+    }
   }
 
   enqueue(rspOutPort, CHIResponseMsg, response_latency) {
@@ -4158,6 +4163,7 @@ action(Send_CompI, desc="") {
     out_msg.Destination.add(tbe.requestor);
     out_msg.txnId := tbe.txnId;
     out_msg.dbid := tbe.txnId;
+    out_msg.stale := is_stale_resp;
   }
 }
 
