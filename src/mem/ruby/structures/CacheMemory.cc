@@ -373,9 +373,16 @@ CacheMemory::cacheProbe(Addr address) const
 
     int64_t cacheSet = addressToCacheSet(address);
     std::vector<ReplaceableEntry*> candidates;
-    for (int i = 0; i < m_cache_assoc; i++) {
-        candidates.push_back(static_cast<ReplaceableEntry*>(
-                                                       m_cache[cacheSet][i]));
+    const AbstractCacheEntry *tail = nullptr;
+    for (auto *entry : m_cache[cacheSet]) {
+        candidates.push_back(entry);
+        if (entry->lowReplacementPriority &&
+            (!tail || entry->getLastAccess() < tail->getLastAccess())) {
+            tail = entry;
+        }
+    }
+    if (tail) {
+        return tail->m_Address;
     }
     return m_cache[cacheSet][m_replacementPolicy_ptr->
                         getVictim(candidates)->getWay()]->m_Address;
@@ -403,14 +410,22 @@ CacheMemory::lookup(Addr address) const
     return m_cache[cacheSet][loc];
 }
 
+// Keep the access timestamp for coldness and ordering among demoted lines.
+void
+CacheMemory::setLRU(Addr address)
+{
+    auto *entry = lookup(address);
+    assert(entry != nullptr);
+    entry->lowReplacementPriority = true;
+}
+
 // Sets the most recently used bit for a cache block
 void
 CacheMemory::setMRU(Addr address)
 {
     AbstractCacheEntry* entry = lookup(makeLineAddress(address));
     if (entry != nullptr) {
-        m_replacementPolicy_ptr->touch(entry->replacementData);
-        entry->setLastAccess(curTick());
+        setMRU(entry);
     }
 }
 
@@ -419,6 +434,7 @@ CacheMemory::setMRU(AbstractCacheEntry *entry)
 {
     assert(entry != nullptr);
     m_replacementPolicy_ptr->touch(entry->replacementData);
+    entry->lowReplacementPriority = false;
     entry->setLastAccess(curTick());
 }
 
@@ -437,6 +453,7 @@ CacheMemory::setMRU(Addr address, int occupancy)
         } else {
             m_replacementPolicy_ptr->touch(entry->replacementData);
         }
+        entry->lowReplacementPriority = false;
         entry->setLastAccess(curTick());
     }
 }

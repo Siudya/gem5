@@ -94,6 +94,7 @@ enumeration(CHIRequestType, desc="") {
 
   StashOnceShared;
   StashOnceUnique;
+  SnpStashUnique;
 
   DvmOpNonSync;
   DvmOpSync;
@@ -145,6 +146,8 @@ structure(CHIRequestMsg, desc="", interface="Message") {
 
   // Delegato fix_2: L1D piggybacks AMO reuse flag on writeback to L2
   bool child_amo_reused, default="false", desc="Delegato: L1D AMO reuse on this line";
+  bool no_stash, default="false", desc="Prevent recursive cacheless-HA stash attempts";
+  bool stash_dirty, default="false", desc="Stash payload is dirty";
 
   // AMO traffic attribution (evaluation only): set on requests an AMO
   // causes, inherited by every message the handling TBE emits, and read
@@ -204,6 +207,7 @@ structure(CHIResponseMsg, desc="", interface="Message") {
   Addr dbid,            desc="Data Buffer ID", default="0";
   bool usesSlotId,      desc="True if txnId carries a far-AR local slot_id (route via slot index)", default="false";
   bool reuse_bit,       desc="Delegato reuse feedback from owner", default="false";
+  bool dataPull,        desc="Target CA accepts SnpStashUnique data", default="false";
   //NOTE: not in CHI and for debuging only
 
   bool amoTagged,       desc="Message is in an AMO's causal chain", default="false";

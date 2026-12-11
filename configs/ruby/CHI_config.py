@@ -322,6 +322,9 @@ class Base_CHI_Cache_Controller(CHI_Cache_Controller):
         self.is_CA = False
         self.caha_chiplet_id = -1
         self.caha_slice_id = -1
+        self.ha_stash_policy = 0
+        self.ca_stash_policy = 3
+        self.ca_stash_cold_cycles = 200000
 
 
 class CHI_L1Controller(Base_CHI_Cache_Controller):

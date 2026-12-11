@@ -67,6 +67,18 @@ transition({I,SC,UC,SD,UD,UD_T,RU,RSC,RSD,RUSD,SC_RSC,UC_RSC,SD_RSC,UD_RSC,UC_RU
   AllocateTBE_Snoop;
 }
 
+transition(I, SnpStashUnique, BUSY_BLKD) {
+  Accept_SnpStashUnique;
+  Pop_SnpInPort;
+}
+
+transition({I,SC,UC,SD,UD,UD_T,RU,RSC,RSD,RUSD,SC_RSC,UC_RSC,SD_RSC,
+            UD_RSC,UC_RU,UD_RU,UD_RSD,SD_RSD,RUSC,BUSY_INTR,BUSY_BLKD},
+           DeclineSnpStashUnique) {
+  Decline_SnpStashUnique;
+  Pop_SnpInPort;
+}
+
 transition({I}, AllocDvmSnoop) {
   AllocateTBE_DvmSnoop;
 }
@@ -1475,6 +1487,31 @@ transition(BUSY_BLKD, SendCompDBIDRespStale) {
   ProcessNextState_ClearPending;
 }
 
+transition(BUSY_BLKD, SendSnpStashUnique) {
+  Pop_TriggerQueue;
+  Send_SnpStashUnique;
+  ProcessNextState_ClearPending;
+}
+
+transition(BUSY_BLKD, SendStashCompData) {
+  Pop_TriggerQueue;
+  Send_StashCompData;
+  ProcessNextState_ClearPending;
+}
+
+transition(BUSY_BLKD, SendStashCompAck) {
+  Pop_TriggerQueue;
+  Send_StashCompAck;
+  ProcessNextState_ClearPending;
+}
+
+transition(BUSY_BLKD, StashCompData) {
+  Receive_ReqDataResp;
+  Finish_StashData;
+  Pop_DataInQueue;
+  ProcessNextState;
+}
+
 transition(BUSY_BLKD, MaintainCoherence) {
   Pop_TriggerQueue;
   Initiate_MaintainCoherence;
@@ -1653,6 +1690,13 @@ transition(BUSY_BLKD,
             SnpResp_SC_Fwded_I,SnpResp_SD_Fwded_I}) {
   Receive_SnpResp;
   UpdateDirState_FromSnpResp;
+  Pop_RespInQueue;
+  ProcessNextState;
+}
+
+transition(BUSY_BLKD, SnpResp_I_DataPull) {
+  Receive_SnpResp;
+  Handle_StashAccepted;
   Pop_RespInQueue;
   ProcessNextState;
 }

@@ -786,6 +786,9 @@ void initializeTBE(TBE tbe, Addr addr, int storSlot) {
   tbe.delayNextAction := intToTick(0);
 
   tbe.is_stale := false;
+  tbe.no_stash := false;
+  tbe.is_stash_fill := false;
+  tbe.stash_has_victim := false;
 }
 
 TBE allocateRequestTBE(Addr addr, CHIRequestMsg in_msg), return_by_pointer="yes" {
@@ -809,6 +812,7 @@ TBE allocateRequestTBE(Addr addr, CHIRequestMsg in_msg), return_by_pointer="yes"
   // far-AR: remember to echo usesSlotId on responses this completer sends back.
   tbe.respWithSlotId := in_msg.usesSlotId;
   tbe.ns := in_msg.ns;
+  tbe.no_stash := in_msg.no_stash;
 
   assert(tbe.is_snp_tbe == false);
   assert(tbe.is_repl_tbe == false);
@@ -948,6 +952,28 @@ TBE allocateSnoopTBE(Addr addr, CHIRequestMsg in_msg), return_by_pointer="yes" {
   tbe.use_DMT := false;
   tbe.use_DCT := false;
 
+  return tbe;
+}
+
+TBE allocateStashTBE(CHIRequestMsg msg, Addr victim, bool has_victim),
+                     return_by_pointer="yes" {
+  // The stash bypasses snpRdy, so reserve and consume its slot together.
+  storSnpTBEs.incrementReserved();
+  TBE tbe := allocateSnoopTBE(msg.addr, msg);
+  tbe.state := State:I;
+  tbe.is_stash_fill := true;
+  tbe.doCacheFill := true;
+  tbe.stash_dirty := msg.stash_dirty;
+  tbe.dataUnique := true;
+  tbe.dataDirty := msg.stash_dirty;
+  tbe.stash_has_victim := has_victim;
+  tbe.stash_victim_addr := victim;
+  if (msg.stash_dirty) {
+    tbe.expected_req_resp.addExpectedDataType(CHIDataType:CompData_UD_PD);
+  } else {
+    tbe.expected_req_resp.addExpectedDataType(CHIDataType:CompData_UC);
+  }
+  tbe.expected_req_resp.setExpectedCount(1);
   return tbe;
 }
 
@@ -1188,6 +1214,10 @@ void prepareRequestRetry(TBE tbe, CHIRequestMsg & out_msg) {
   out_msg.accAddr := tbe.pendReqAccAddr;
   out_msg.accSize := tbe.pendReqAccSize;
   out_msg.type := tbe.pendReqType;
+  if (tbe.pendReqType == CHIRequestType:WriteBackFull ||
+      tbe.pendReqType == CHIRequestType:WriteEvictFull) {
+    out_msg.no_stash := tbe.no_stash;
+  }
   out_msg.Destination := tbe.pendReqDest;
   out_msg.dataToFwdRequestor := tbe.pendReqD2OrigReq;
   out_msg.retToSrc := tbe.pendReqRetToSrc;
@@ -1412,7 +1442,8 @@ void copyCacheAndDir(CacheEntry cache_entry, DirEntry dir_entry,
   }
 
   // set MRU for accessed block
-  if (is_valid(cache_entry) && ((tbe.is_local_pf || tbe.is_remote_pf) == false)) {
+  if (is_valid(cache_entry) && !cache_entry.is_stashed &&
+      ((tbe.is_local_pf || tbe.is_remote_pf) == false)) {
     cache.setMRU(cache_entry);
   }
 
@@ -1518,6 +1549,35 @@ void setDataToBeStates(TBE tbe) {
   }
   tbe.dataToBeInvalid := false;
   tbe.dataToBeSharedClean := false;
+}
+
+void queueHaStash(TBE tbe) {
+  cahaStats.incHaStashEligible();
+  if (tbe.no_stash) {
+    cahaStats.incHaStashSkippedNoStash();
+  } else {
+    int src_die := cahaStats.chipletForMachine(tbe.requestor);
+    if (src_die >= 0 && (ha_stash_policy == 2 || src_die != caha_chiplet_id)) {
+      int target_die := caha_chiplet_id;
+      if (ha_stash_policy == 2) {
+        target_die := 1 - src_die;
+      }
+      MachineID target := cahaStats.lookupCaMachineId(target_die, caha_slice_id);
+      bool cross_die := target_die != caha_chiplet_id;
+      if (target.isValid() && cahaStats.haCheckCooldownAndCount(cross_die)) {
+        tbe.stash_target := target;
+        tbe.stash_is_cross := cross_die;
+        tbe.stash_active := true;
+        tbe.actions.push(Event:SendSnpStashUnique);
+      }
+    }
+  }
+}
+
+void queueHaDramWriteback(TBE tbe) {
+  tbe.actions.push(Event:SendWriteNoSnp);
+  tbe.actions.push(Event:WriteBEPipe);
+  tbe.actions.push(Event:SendWBData);
 }
 
 void setExpectedForInvSnoop(TBE tbe, bool expectCleanWB) {

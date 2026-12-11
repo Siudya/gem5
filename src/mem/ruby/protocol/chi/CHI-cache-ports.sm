@@ -93,8 +93,13 @@ in_port(rspInPort, CHIResponseMsg, rspIn, rank=10,
                 getCacheEntry(in_msg.addr), tbe);
       } else {
         TBE tbe := getCurrentActiveTBE(in_msg.addr);
-        trigger(respToEvent(in_msg.type, tbe), in_msg.addr,
-                getCacheEntry(in_msg.addr), tbe);
+        if (in_msg.type == CHIResponseType:SnpResp_I && in_msg.dataPull) {
+          trigger(Event:SnpResp_I_DataPull, in_msg.addr,
+                  getCacheEntry(in_msg.addr), tbe);
+        } else {
+          trigger(respToEvent(in_msg.type, tbe), in_msg.addr,
+                  getCacheEntry(in_msg.addr), tbe);
+        }
       }
     }
   }
@@ -119,8 +124,14 @@ in_port(datInPort, CHIDataMsg, datIn, rank=9,
         trigger(dataToEvent(in_msg.type), in_msg.addr,
                 getCacheEntry(in_msg.addr), tbe);
       } else {
-        trigger(dataToEvent(in_msg.type), in_msg.addr,
-                getCacheEntry(in_msg.addr), getCurrentActiveTBE(in_msg.addr));
+        TBE tbe := getCurrentActiveTBE(in_msg.addr);
+        if (is_valid(tbe) && tbe.is_stash_fill) {
+          trigger(Event:StashCompData, in_msg.addr,
+                  getCacheEntry(in_msg.addr), tbe);
+        } else {
+          trigger(dataToEvent(in_msg.type), in_msg.addr,
+                  getCacheEntry(in_msg.addr), tbe);
+        }
       }
     }
   }
@@ -148,10 +159,9 @@ in_port(snpRdyPort, CHIRequestMsg, snpRdy, rank=8,
                 nullCacheEntry(), tbe);
       } else {
         TBE tbe := getCurrentActiveTBE(in_msg.addr);
-        if (is_valid(tbe) && tbe.hasUseTimeout) {
-          // we may be in the BUSY_INTR waiting for a cache block, but if
-          // the timeout is set the snoop must still wait, so trigger the
-          // stall form here to prevent creating other states
+        if (is_valid(tbe) && (tbe.hasUseTimeout || tbe.is_stash_fill)) {
+          // These TBEs can be BUSY_INTR while waiting for a cache block,
+          // but cannot take the normal request/replacement snoop hazard.
           trigger(Event:SnpStalled, in_msg.addr,
                   getCacheEntry(in_msg.addr), tbe);
         } else {
@@ -184,7 +194,29 @@ in_port(snpInPort, CHIRequestMsg, snpIn, rank=7) {
     printResources();
     peek(snpInPort, CHIRequestMsg) {
       assert(in_msg.allowRetry == false);
-      if (in_msg.usesTxnId) {
+      if (in_msg.type == CHIRequestType:SnpStashUnique) {
+        assert(is_CA);
+        CacheEntry entry := getCacheEntry(in_msg.addr);
+        TBE tbe := getCurrentActiveTBE(in_msg.addr);
+        bool present := is_valid(entry) || is_valid(tbe) ||
+                        (getState(tbe, entry, in_msg.addr) != State:I);
+        Addr victim := intToAddress(0);
+        bool has_victim := false;
+        int admission := cahaStats.evaluateCaStashAdmission(
+            in_msg.addr, ca_stash_policy, curTick(),
+            cyclesToTicks(ca_stash_cold_cycles), present,
+            storSnpTBEs.slotsAvailable(), storReplTBEs.slotsAvailable(),
+            victim, has_victim);
+        DPRINTF(RubySlicc, "Stash admission addr=%#x result=%d dirty=%d from=%s victim=%#x has_victim=%d\n",
+                in_msg.addr, admission, in_msg.stash_dirty, in_msg.requestor,
+                victim, has_victim);
+        if (admission == 0) {
+          trigger(Event:DeclineSnpStashUnique, in_msg.addr, entry, tbe);
+        } else {
+          tbe := allocateStashTBE(in_msg, victim, has_victim);
+          trigger(Event:SnpStashUnique, in_msg.addr, entry, tbe);
+        }
+      } else if (in_msg.usesTxnId) {
         TBE preexistingTBE := getDvmTBE(in_msg.txnId);
         // If this is just building on another transaction invoke the thing directly
         if (is_valid(preexistingTBE)){

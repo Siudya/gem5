@@ -3,6 +3,8 @@
 #define __MEM_RUBY_STRUCTURES_CAHA_STASH_STATS_HH__
 #include "base/statistics.hh"
 #include "base/types.hh"
+#include <algorithm>
+#include <array>
 #include <functional>
 #include <optional>
 #include <unordered_map>
@@ -28,13 +30,56 @@ class CAHAStashStats {
                    const TbeTableT *tbes,
                    const TbeTableT *snpTbes, const TbeTableT *replTbes,
                    bool isCA, int chipletId, int sliceId,
+                   MachineID machine,
                    const IntVec &nodeIdToChiplet, MachineType cacheType,
-                   const EntryT *, StateT cleanShared, StateT cleanUnique)
+                   const EntryT *, StateT cleanShared, StateT cleanUnique,
+                   StateT dirtyShared, StateT dirtyUnique, bool elastic)
         : nodeIdToChiplet(nodeIdToChiplet), cacheType(cacheType),
+          caElastic(elastic),
           stats(parent, *this)
     {
         if (isCA && chipletId >= 0 && sliceId >= 0) {
             registeredProbeKey = makeKey(chipletId, sliceId);
+            machineRegistry()[*registeredProbeKey] = machine;
+            scanCaSet = [cache, tbes, snpTbes, replTbes, cleanShared,
+                         cleanUnique, dirtyShared, dirtyUnique](
+                            Addr line, Tick now, Tick coldTicks,
+                            bool chooseVictim) {
+                CaSet set;
+                std::vector<const AbstractCacheEntry *> entries;
+                cache->getSetEntriesReadOnly(line, entries, set.invalidWays);
+                if (set.invalidWays > 0 || !chooseVictim) {
+                    return set;
+                }
+
+                std::array<const EntryT *, 3> oldest{};
+                for (const auto *entry : entries) {
+                    const auto *ce = static_cast<const EntryT *>(entry);
+                    set.stashedWays += ce->m_is_stashed;
+                    const bool clean = ce->m_state == cleanShared ||
+                                       ce->m_state == cleanUnique;
+                    const bool dirty = ce->m_state == dirtyShared ||
+                                       ce->m_state == dirtyUnique;
+                    const Tick lastTouch = ce->getLastAccess();
+                    const Addr addr = ce->m_Address;
+                    if ((!clean && !dirty) || tbes->isPresent(addr) ||
+                        snpTbes->isPresent(addr) || replTbes->isPresent(addr)) {
+                        continue;
+                    }
+                    if (!ce->m_is_stashed &&
+                        (now < lastTouch || now - lastTouch < coldTicks)) {
+                        continue;
+                    }
+
+                    const auto kind = ce->m_is_stashed ? 2 : (clean ? 0 : 1);
+                    if (!oldest[kind] ||
+                        lastTouch < oldest[kind]->getLastAccess()) {
+                        oldest[kind] = ce;
+                        set.victims[kind] = addr;
+                    }
+                }
+                return set;
+            };
             probeRegistry()[*registeredProbeKey] =
                 [cache, tbes, snpTbes, replTbes, cleanShared, cleanUnique](Addr line) {
                     CAProbeResult res;
@@ -59,7 +104,10 @@ class CAHAStashStats {
         }
     }
     ~CAHAStashStats() {
-        if (registeredProbeKey) probeRegistry().erase(*registeredProbeKey);
+        if (registeredProbeKey) {
+            probeRegistry().erase(*registeredProbeKey);
+            machineRegistry().erase(*registeredProbeKey);
+        }
     }
 
     void recordHaCopyBack(Addr lineAddr, int srcDie, int haDie, int sliceId,
@@ -86,7 +134,148 @@ class CAHAStashStats {
         evictShadow[lineAddr] = {evictorDie, isDirty, curTick, wasRemoteToHA};
     }
     void eraseHaEvictShadow(Addr lineAddr) { evictShadow.erase(lineAddr); }
-    void clearShadowState() { evictShadow.clear(); }
+    void clearShadowState() {
+        evictShadow.clear();
+        haCrossDieExp = 0;
+        haCrossDieSkip = 0;
+        caStashWays = 14;
+        clearCaEpoch();
+    }
+
+    void incHaStashEligible() { ++stats.haStashEligible; }
+    void incHaStashSkippedNoStash() { ++stats.haStashSkippedNoStash; }
+
+    bool haCheckCooldownAndCount(bool isCrossDie) {
+        if (isCrossDie && haCrossDieSkip > 0) {
+            --haCrossDieSkip;
+            ++stats.haStashSkippedCooldown;
+            return false;
+        }
+        return true;
+    }
+
+    void recordHaStashSent(bool isCrossDie, bool isDirty) {
+        ++stats.haStashSentTotal;
+        ++(isCrossDie ? stats.haStashSentCrossDie : stats.haStashSentLocal);
+        ++(isDirty ? stats.haStashSentFromWB : stats.haStashSentFromWE);
+    }
+
+    void recordHaStashApproved(bool isCrossDie, bool isDirty) {
+        ++stats.haStashApprovedTotal;
+        ++(isCrossDie ? stats.haStashApprovedCrossDie :
+                       stats.haStashApprovedLocal);
+        if (isDirty) {
+            ++stats.haStashSavedDramWrites;
+        }
+        if (isCrossDie) {
+            haCrossDieExp = 0;
+            haCrossDieSkip = 0;
+        }
+    }
+
+    void recordHaStashRejected(bool isCrossDie) {
+        ++stats.haStashRejectedTotal;
+        if (isCrossDie) {
+            haCrossDieExp = std::min(6, haCrossDieExp + 1);
+            haCrossDieSkip = 1 << haCrossDieExp;
+        }
+    }
+
+    void recordHaStashFallback(bool isDirty) {
+        ++(isDirty ? stats.haStashFallbackDramWrite :
+                    stats.haStashFallbackCleanDrop);
+    }
+
+    void recordCaLocalAccess(bool isMiss) {
+        if (caElastic) {
+            ++epLocalAccesses;
+            epLocalMisses += isMiss;
+            maybeUpdateElasticQuota();
+        }
+    }
+
+    void recordCaStashDctHit() {
+        ++stats.caStashDctHits;
+        ++epStashDctHits;
+        maybeUpdateElasticQuota();
+    }
+
+    void recordCaStashLocalHit() { ++stats.caStashLocalHits; }
+
+    void recordCaStashEvicted(bool wasHit) {
+        if (wasHit) {
+            ++stats.caStashEvictedUsed;
+        } else {
+            ++stats.caStashEvictedUnused;
+            ++epStashEvictedUnused;
+        }
+        maybeUpdateElasticQuota();
+    }
+
+    int evaluateCaStashAdmission(Addr lineAddr, int caPolicy, Tick now,
+                                Tick coldTicks, bool hasEntryOrTbe,
+                                int freeSnpTbes, int freeReplTbes,
+                                Addr &outVictimAddr, bool &outHasVictim) {
+        ++stats.caStashRecvTotal;
+        maybeUpdateElasticQuota();
+        outVictimAddr = 0;
+        outHasVictim = false;
+
+        const auto reject = [this](statistics::Scalar &reason) {
+            ++stats.caStashRejectedTotal;
+            ++reason;
+            return 0;
+        };
+        const auto approve = [this](int result, statistics::Scalar &reason) {
+            ++stats.caStashApprovedTotal;
+            ++reason;
+            return result;
+        };
+
+        if (hasEntryOrTbe) {
+            return reject(stats.caStashRejectedPresentOrTBE);
+        }
+        if (freeSnpTbes <= 2) {
+            return reject(stats.caStashRejectedSnpTBEReserve);
+        }
+        const auto set = scanCaSet(lineAddr, now, coldTicks,
+                                   caPolicy >= 2 && freeReplTbes > 2);
+        if (set.invalidWays > 0) {
+            return approve(1, stats.caStashApprovedInvalid);
+        }
+        if (freeReplTbes <= 2) {
+            return reject(stats.caStashRejectedSnpTBEReserve);
+        }
+        if (caPolicy == 1) {
+            return reject(stats.caStashRejectedNoColdOrQuota);
+        }
+        if (caPolicy == 0) {
+            return approve(5, stats.caStashApprovedNaiveRepl);
+        }
+
+        const bool allowLocalVictim = caPolicy == 2 ||
+                                      set.stashedWays < caStashWays;
+        auto pick = [&](int kind, statistics::Scalar &reason) {
+            outVictimAddr = *set.victims[kind];
+            outHasVictim = true;
+            return approve(2 + kind, reason);
+        };
+        if (allowLocalVictim && set.victims[0]) {
+            return pick(0, stats.caStashApprovedColdClean);
+        }
+        if (allowLocalVictim && set.victims[1]) {
+            return pick(1, stats.caStashApprovedColdDirty);
+        }
+        if ((caPolicy == 2 || caStashWays > 0) && set.victims[2]) {
+            return pick(2, stats.caStashApprovedL4SelfRepl);
+        }
+        return reject(stats.caStashRejectedNoColdOrQuota);
+    }
+
+    MachineID lookupCaMachineId(int chipletId, int sliceId) const {
+        auto it = machineRegistry().find(makeKey(chipletId, sliceId));
+        return it == machineRegistry().end() ? MachineID() : it->second;
+    }
     void recordHaDramRead(Addr lineAddr, int reqDie, int haDie,
                           Tick curTick, Tick clockPeriod) {
         ++stats.haDramReadTotal;
@@ -260,10 +449,53 @@ class CAHAStashStats {
         static std::unordered_map<int, std::function<CAProbeResult(Addr)>> registry;
         return registry;
     }
+    static std::unordered_map<int, MachineID> &machineRegistry() {
+        static std::unordered_map<int, MachineID> registry;
+        return registry;
+    }
     std::unordered_map<Addr, EvictRecord> evictShadow;
     std::optional<int> registeredProbeKey;
     const IntVec &nodeIdToChiplet;
     const MachineType cacheType;
+
+    struct CaSet {
+        int invalidWays = 0;
+        int stashedWays = 0;
+        // Cold clean, cold dirty, and already stashed.
+        std::array<std::optional<Addr>, 3> victims;
+    };
+    std::function<CaSet(Addr, Tick, Tick, bool)> scanCaSet;
+    int haCrossDieExp = 0;
+    int haCrossDieSkip = 0;
+    const bool caElastic;
+    int caStashWays = 14;
+    int epEvents = 0;
+    int epLocalAccesses = 0;
+    int epLocalMisses = 0;
+    int epStashDctHits = 0;
+    int epStashEvictedUnused = 0;
+
+    void clearCaEpoch() {
+        epEvents = epLocalAccesses = epLocalMisses = 0;
+        epStashDctHits = epStashEvictedUnused = 0;
+    }
+
+    void maybeUpdateElasticQuota() {
+        if (!caElastic || ++epEvents < 1024) {
+            return;
+        }
+        ++stats.caStashQuotaUpdates;
+        stats.caStashQuotaSum += caStashWays;
+        if ((epLocalAccesses >= 64 && epLocalMisses * 4 >= epLocalAccesses) ||
+            (epStashEvictedUnused >= 16 &&
+             epStashEvictedUnused > epStashDctHits * 4)) {
+            caStashWays = std::max(0, caStashWays - 4);
+        } else if (epLocalMisses < 32 ||
+                   epStashDctHits > epStashEvictedUnused) {
+            caStashWays = std::min(14, caStashWays + 2);
+        }
+        clearCaEpoch();
+    }
 
     struct CAHAStatsGroup : public statistics::Group {
       CAHAStatsGroup(statistics::Group *parent, CAHAStashStats &owner)
@@ -314,6 +546,38 @@ class CAHAStashStats {
         ADD_STAT(haStashProbeNoSafeSlot, "haStashProbeNoSafeSlot count"),
         ADD_STAT(haStashProbeSumInvalidWays, "haStashProbeSumInvalidWays count"),
         ADD_STAT(haStashProbeSumCleanReplicaNoSharerWays, "haStashProbeSumCleanReplicaNoSharerWays count"),
+        ADD_STAT(haStashEligible, "haStashEligible count"),
+        ADD_STAT(haStashSkippedNoStash, "haStashSkippedNoStash count"),
+        ADD_STAT(haStashSkippedCooldown, "haStashSkippedCooldown count"),
+        ADD_STAT(haStashSentTotal, "haStashSentTotal count"),
+        ADD_STAT(haStashSentLocal, "haStashSentLocal count"),
+        ADD_STAT(haStashSentCrossDie, "haStashSentCrossDie count"),
+        ADD_STAT(haStashSentFromWB, "haStashSentFromWB count"),
+        ADD_STAT(haStashSentFromWE, "haStashSentFromWE count"),
+        ADD_STAT(haStashApprovedTotal, "haStashApprovedTotal count"),
+        ADD_STAT(haStashApprovedLocal, "haStashApprovedLocal count"),
+        ADD_STAT(haStashApprovedCrossDie, "haStashApprovedCrossDie count"),
+        ADD_STAT(haStashRejectedTotal, "haStashRejectedTotal count"),
+        ADD_STAT(haStashFallbackDramWrite, "haStashFallbackDramWrite count"),
+        ADD_STAT(haStashFallbackCleanDrop, "haStashFallbackCleanDrop count"),
+        ADD_STAT(haStashSavedDramWrites, "haStashSavedDramWrites count"),
+        ADD_STAT(caStashRecvTotal, "caStashRecvTotal count"),
+        ADD_STAT(caStashApprovedTotal, "caStashApprovedTotal count"),
+        ADD_STAT(caStashApprovedInvalid, "caStashApprovedInvalid count"),
+        ADD_STAT(caStashApprovedColdClean, "caStashApprovedColdClean count"),
+        ADD_STAT(caStashApprovedColdDirty, "caStashApprovedColdDirty count"),
+        ADD_STAT(caStashApprovedL4SelfRepl, "caStashApprovedL4SelfRepl count"),
+        ADD_STAT(caStashApprovedNaiveRepl, "caStashApprovedNaiveRepl count"),
+        ADD_STAT(caStashRejectedTotal, "caStashRejectedTotal count"),
+        ADD_STAT(caStashRejectedPresentOrTBE, "caStashRejectedPresentOrTBE count"),
+        ADD_STAT(caStashRejectedSnpTBEReserve, "caStashRejectedSnpTBEReserve count"),
+        ADD_STAT(caStashRejectedNoColdOrQuota, "caStashRejectedNoColdOrQuota count"),
+        ADD_STAT(caStashDctHits, "caStashDctHits count"),
+        ADD_STAT(caStashLocalHits, "caStashLocalHits count"),
+        ADD_STAT(caStashEvictedUsed, "caStashEvictedUsed count"),
+        ADD_STAT(caStashEvictedUnused, "caStashEvictedUnused count"),
+        ADD_STAT(caStashQuotaUpdates, "caStashQuotaUpdates count"),
+        ADD_STAT(caStashQuotaSum, "caStashQuotaSum count"),
         ADD_STAT(haReuseCycleBuckets, "HA preventable miss reuse age in Ruby cycles")
       {
         haReuseCycleBuckets.init(5);
@@ -371,6 +635,20 @@ class CAHAStashStats {
       statistics::Scalar haStashProbeNoSafeSlot;
       statistics::Scalar haStashProbeSumInvalidWays;
       statistics::Scalar haStashProbeSumCleanReplicaNoSharerWays;
+      statistics::Scalar haStashEligible, haStashSkippedNoStash, haStashSkippedCooldown;
+      statistics::Scalar haStashSentTotal, haStashSentLocal, haStashSentCrossDie;
+      statistics::Scalar haStashSentFromWB, haStashSentFromWE;
+      statistics::Scalar haStashApprovedTotal, haStashApprovedLocal, haStashApprovedCrossDie;
+      statistics::Scalar haStashRejectedTotal, haStashFallbackDramWrite;
+      statistics::Scalar haStashFallbackCleanDrop, haStashSavedDramWrites;
+      statistics::Scalar caStashRecvTotal, caStashApprovedTotal;
+      statistics::Scalar caStashApprovedInvalid, caStashApprovedColdClean;
+      statistics::Scalar caStashApprovedColdDirty, caStashApprovedL4SelfRepl;
+      statistics::Scalar caStashApprovedNaiveRepl, caStashRejectedTotal;
+      statistics::Scalar caStashRejectedPresentOrTBE, caStashRejectedSnpTBEReserve;
+      statistics::Scalar caStashRejectedNoColdOrQuota, caStashDctHits, caStashLocalHits;
+      statistics::Scalar caStashEvictedUsed, caStashEvictedUnused;
+      statistics::Scalar caStashQuotaUpdates, caStashQuotaSum;
       statistics::Vector haReuseCycleBuckets;
     } stats;
 };

@@ -260,6 +260,20 @@ action(Initiate_Request, desc="") {
     // only a msg that was already retried doesn't allow a retry
     was_retried := in_msg.allowRetry == false;
   }
+  if (is_CA && ha_stash_policy > 0 && !tbe.is_local_pf && !tbe.is_remote_pf &&
+      (tbe.reqType == CHIRequestType:ReadShared ||
+       tbe.reqType == CHIRequestType:ReadUnique ||
+       tbe.reqType == CHIRequestType:ReadNotSharedDirty ||
+       tbe.reqType == CHIRequestType:ReadOnce ||
+       tbe.reqType == CHIRequestType:MakeReadUnique ||
+       tbe.reqType == CHIRequestType:CleanUnique)) {
+    cahaStats.recordCaLocalAccess(is_invalid(cache_entry));
+    if (is_valid(cache_entry) && cache_entry.is_stashed) {
+      cahaStats.recordCaStashLocalHit();
+      cache_entry.is_stashed := false;
+      cache_entry.stash_hit := true;
+    }
+  }
   DirEntry dir_entry := getDirEntry(address);
   copyCacheAndDir(cache_entry, dir_entry, tbe, initial);
   if (is_HN && caha_chiplet_id >= 0 &&
@@ -327,6 +341,20 @@ action(Initiate_Snoop, desc="") {
     set_tbe(allocateSnoopTBE(address, in_msg));
   }
   copyCacheAndDir(cache_entry, getDirEntry(address), tbe, initial);
+
+  if (is_CA && is_valid(cache_entry) && cache_entry.is_stashed &&
+      tbe.dataValid &&
+      (tbe.reqType == CHIRequestType:SnpSharedFwd ||
+       tbe.reqType == CHIRequestType:SnpUniqueFwd ||
+       tbe.reqType == CHIRequestType:SnpNotSharedDirtyFwd ||
+       tbe.reqType == CHIRequestType:SnpOnceFwd ||
+       tbe.reqType == CHIRequestType:SnpShared ||
+       tbe.reqType == CHIRequestType:SnpUnique ||
+       tbe.reqType == CHIRequestType:SnpOnce)) {
+    cahaStats.recordCaStashDctHit();
+    cache_entry.stash_hit := true;
+    DPRINTF(RubySlicc, "Stash DCT hit addr=%#x type=%s\n", address, tbe.reqType);
+  }
 
   // if we end up with valid data drop it if no entry allocated
   tbe.dataToBeInvalid := is_invalid(cache_entry);
@@ -402,13 +430,22 @@ action(Initiate_Replacement, desc="") {
   if (unify_repl_TBEs) {
     peek(replTriggerInPort, ReplacementMsg) {
       set_tbe(allocateReplacementTBEOnSlot(address, in_msg.slot));
+      tbe.no_stash := in_msg.no_stash;
       DPRINTF(RubySlicc, "Allocated replacement TBE on slot %d\n", tbe.storSlot);
     }
   } else {
     set_tbe(allocateReplacementTBE(address));
+    peek(replTriggerInPort, ReplacementMsg) {
+      tbe.no_stash := in_msg.no_stash;
+    }
     DPRINTF(RubySlicc, "Allocated replacement TBE on new slot %d\n", tbe.storSlot);
   }
   copyCacheAndDir(cache_entry, getDirEntry(address), tbe, initial);
+
+  if (is_CA && is_valid(cache_entry) && cache_entry.is_stashed) {
+    tbe.no_stash := true;
+    cahaStats.recordCaStashEvicted(cache_entry.stash_hit);
+  }
 
   // UD_RU line needs to be written back because the upstream may be in UC state.
   if (initial == State:UD_RU) {
@@ -1991,10 +2028,14 @@ action(Initiate_MaintainCoherence, desc="") {
     // owner is responsible for the WB
     bool has_non_ex_owner := tbe.dir_ownerExists && !tbe.dir_ownerIsExcl;
     if (is_HN) {
-      if (tbe.dataDirty && !has_non_ex_owner) {
-        tbe.actions.push(Event:SendWriteNoSnp);
-        tbe.actions.push(Event:WriteBEPipe);
-        tbe.actions.push(Event:SendWBData);
+      if (ha_stash_policy > 0 && !alloc_on_writeback && !has_non_ex_owner &&
+          tbe.dir_sharers.isEmpty() &&
+          (tbe.reqType == CHIRequestType:WriteBackFull ||
+           tbe.reqType == CHIRequestType:WriteEvictFull)) {
+        queueHaStash(tbe);
+      }
+      if (!tbe.stash_active && tbe.dataDirty && !has_non_ex_owner) {
+        queueHaDramWriteback(tbe);
       }
     } else {
       if (tbe.dir_sharers.isEmpty() && (tbe.dataDirty || tbe.dataUnique)) {
@@ -2012,7 +2053,9 @@ action(Initiate_MaintainCoherence, desc="") {
   } else if (tbe.dataValid) {
     tbe.actions.push(Event:CheckCacheFill);
   }
-  tbe.actions.push(Event:TagArrayWrite);
+  if (!tbe.stash_active) {
+    tbe.actions.push(Event:TagArrayWrite);
+  }
 }
 
 
@@ -2406,6 +2449,7 @@ action(Send_WriteBackOrWriteEvict, desc="") {
       prepareRequest(tbe, CHIRequestType:WriteEvictFull, out_msg);
     }
     out_msg.Destination.add(mapAddressToDownstreamMachine(tbe.addr));
+    out_msg.no_stash := tbe.no_stash;
     allowRequestRetry(tbe, out_msg);
     // Delegato fix_2: piggyback L1D AMO reuse flag to L2
     if (is_valid(cache_entry)) {
@@ -2595,6 +2639,110 @@ action(Send_SnpCleanInvalid_NoReq, desc="") {
     setExpectedForInvSnoop(tbe, false);
     tbe.expected_snp_resp.setExpectedCount(out_msg.Destination.count());
   }
+}
+
+action(Send_SnpStashUnique, desc="Offer the victim to the selected CA") {
+  assert(tbe.stash_active && tbe.expected_snp_resp.hasExpected() == false);
+  enqueue(snpOutPort, CHIRequestMsg, snoop_latency) {
+    out_msg.addr := address;
+    out_msg.type := CHIRequestType:SnpStashUnique;
+    out_msg.requestor := machineID;
+    out_msg.retToSrc := false;
+    out_msg.stash_dirty := tbe.dataDirty;
+    out_msg.Destination.add(tbe.stash_target);
+  }
+  tbe.expected_snp_resp.clear(1);
+  tbe.expected_snp_resp.addExpectedRespType(CHIResponseType:SnpResp_I);
+  tbe.expected_snp_resp.setExpectedCount(1);
+  cahaStats.recordHaStashSent(tbe.stash_is_cross, tbe.dataDirty);
+  DPRINTF(RubySlicc, "Stash dispatch addr=%#x source=%s dirty=%d target=%s\n",
+          address, tbe.reqType, tbe.dataDirty, tbe.stash_target);
+}
+
+action(Send_StashCompData, desc="Send the retained copyback to the target CA") {
+  assert(tbe.dataValid && tbe.dataToBeInvalid);
+  tbe.snd_destination := tbe.stash_target;
+  if (tbe.dataDirty) {
+    tbe.snd_msgType := CHIDataType:CompData_UD_PD;
+  } else {
+    tbe.snd_msgType := CHIDataType:CompData_UC;
+  }
+  tbe.expected_req_resp.clear(1);
+  tbe.expected_req_resp.addExpectedRespType(CHIResponseType:CompAck);
+  tbe.expected_req_resp.setExpectedCount(1);
+  setupPendingSend(tbe);
+}
+
+action(Accept_SnpStashUnique, desc="Return DataPull for the admitted stash") {
+  assert(tbe.is_stash_fill);
+  enqueue(rspOutPort, CHIResponseMsg, response_latency) {
+    out_msg.addr := address;
+    out_msg.type := CHIResponseType:SnpResp_I;
+    out_msg.responder := machineID;
+    out_msg.Destination.add(tbe.requestor);
+    out_msg.dataPull := true;
+  }
+  incomingTransactionStart(address, curTransitionEvent(), State:I, false);
+}
+
+action(Decline_SnpStashUnique, desc="Reject without touching the resident transaction") {
+  peek(snpInPort, CHIRequestMsg) {
+    enqueue(rspOutPort, CHIResponseMsg, response_latency) {
+      out_msg.addr := address;
+      out_msg.type := CHIResponseType:SnpResp_I;
+      out_msg.responder := machineID;
+      out_msg.Destination.add(in_msg.requestor);
+      out_msg.dataPull := false;
+    }
+  }
+}
+
+action(Send_StashCompAck, desc="Release the HA before attempting replacement") {
+  assert(tbe.is_stash_fill && tbe.dataValid);
+  enqueue(rspOutPort, CHIResponseMsg, response_latency) {
+    out_msg.addr := address;
+    out_msg.type := CHIResponseType:CompAck;
+    out_msg.responder := machineID;
+    out_msg.Destination.add(tbe.requestor);
+  }
+}
+
+action(Finish_StashData, desc="Queue the acknowledgement before the fill") {
+  assert(tbe.is_stash_fill);
+  peek(datInPort, CHIDataMsg) {
+    assert(in_msg.responder == tbe.requestor);
+    assert(in_msg.isAtomicReturnValue == false);
+    if (tbe.dataBlkValid.isFull()) {
+      assert(tbe.expected_req_resp.hasExpected() == false);
+      tbe.dataValid := true;
+      tbe.dataDirty := in_msg.type == CHIDataType:CompData_UD_PD;
+      assert(tbe.dataDirty == tbe.stash_dirty);
+      tbe.actions.push(Event:CheckCacheFill);
+      tbe.actions.push(Event:TagArrayWrite);
+      tbe.actions.pushFrontNB(Event:SendStashCompAck);
+      DPRINTF(RubySlicc, "Stash data addr=%#x type=%s from=%s\n",
+              address, in_msg.type, in_msg.responder);
+    }
+  }
+}
+
+action(Handle_StashAccepted, desc="Install the target as exclusive owner") {
+  assert(tbe.stash_active && tbe.dir_sharers.isEmpty());
+  peek(rspInPort, CHIResponseMsg) {
+    assert(in_msg.responder == tbe.stash_target);
+  }
+  tbe.stash_active := false;
+  cahaStats.recordHaStashApproved(tbe.stash_is_cross, tbe.dataDirty);
+  cahaStats.eraseHaEvictShadow(address);
+  tbe.dir_sharers.add(tbe.stash_target);
+  tbe.dir_owner := tbe.stash_target;
+  tbe.dir_ownerExists := true;
+  tbe.dir_ownerIsExcl := true;
+  tbe.dataMaybeDirtyUpstream := true;
+  tbe.dataToBeInvalid := true;
+  tbe.updateDirOnCompAck := false;
+  tbe.actions.push(Event:SendStashCompData);
+  tbe.actions.push(Event:TagArrayWrite);
 }
 
 action(Send_SnpUnique, desc="") {
@@ -3484,7 +3632,19 @@ action(UpdateDirState_FromReqResp, desc="") {
 action(UpdateDirState_FromSnpResp, desc="") {
   peek(rspInPort, CHIResponseMsg) {
 
-    if (in_msg.type == CHIResponseType:SnpResp_I) {
+    if (tbe.stash_active) {
+      assert(in_msg.type == CHIResponseType:SnpResp_I);
+      assert(in_msg.responder == tbe.stash_target);
+      tbe.stash_active := false;
+      cahaStats.recordHaStashRejected(tbe.stash_is_cross);
+      cahaStats.recordHaStashFallback(tbe.dataDirty);
+      if (tbe.dataDirty) {
+        queueHaDramWriteback(tbe);
+      }
+      tbe.actions.push(Event:TagArrayWrite);
+      DPRINTF(RubySlicc, "Stash rejected addr=%#x dirty=%d\n",
+              address, tbe.dataDirty);
+    } else if (in_msg.type == CHIResponseType:SnpResp_I) {
       // must have been a known sharer otherwise we would receive data
       assert(tbe.dir_sharers.isElement(in_msg.responder));
       tbe.dir_sharers.remove(in_msg.responder);
@@ -4529,6 +4689,11 @@ action(CheckCacheFill, desc="") {
       }
     }
     set_cache_entry(cache.allocate(address, new CacheEntry));
+    if (tbe.is_stash_fill) {
+      cache_entry.is_stashed := true;
+      cache_entry.stash_hit := false;
+      cache.setLRU(address);
+    }
     tbe.actions.pushFront(Event:DataArrayWriteOnFill);
     tbe.actions.pushFront(Event:FillPipe);
 
@@ -4538,7 +4703,12 @@ action(CheckCacheFill, desc="") {
     execute_next := false;
 
     // pick a victim to deallocate
-    Addr victim_addr := cache.cacheProbe(address);
+    Addr victim_addr := tbe.stash_victim_addr;
+    if (!tbe.is_stash_fill || !tbe.stash_has_victim ||
+        is_invalid(getCacheEntry(victim_addr)) ||
+        is_valid(getCurrentActiveTBE(victim_addr))) {
+      victim_addr := cache.cacheProbe(address);
+    }
     CacheEntry victim_entry := getCacheEntry(victim_addr);
     assert(is_valid(victim_entry));
     TBE victim_tbe := getCurrentActiveTBE(victim_addr);
@@ -4551,6 +4721,12 @@ action(CheckCacheFill, desc="") {
       enqueue(replTriggerOutPort, ReplacementMsg, 0) {
         out_msg.addr := victim_addr;
         out_msg.from_addr := address;
+        out_msg.no_stash := tbe.no_stash || tbe.is_stash_fill ||
+                            victim_entry.is_stashed;
+        if (tbe.is_stash_fill) {
+          DPRINTF(RubySlicc, "Stash replacement addr=%#x victim=%#x no_stash=%d\n",
+                  address, victim_addr, out_msg.no_stash);
+        }
         if (unify_repl_TBEs) {
           out_msg.slot := tbe.storSlot;
           DPRINTF(RubySlicc, "Reusing slot %d\n", out_msg.slot);

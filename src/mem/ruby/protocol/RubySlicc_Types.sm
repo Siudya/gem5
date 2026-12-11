@@ -75,7 +75,9 @@ structure(InPort, external = "yes", primitive="yes") {
 }
 
 external_type(NodeID, default="0", primitive="yes");
-external_type(MachineID);
+structure(MachineID, external="yes") {
+  bool isValid();
+}
 structure(IntVec, external="yes") {
 }
 
@@ -221,6 +223,7 @@ structure (CacheMemory, external = "yes") {
   bool isTagPresent(Addr);
   Cycles getTagLatency();
   Cycles getDataLatency();
+  void setLRU(Addr);
   void setMRU(Addr);
   void setMRU(Addr, int);
   void setMRU(AbstractCacheEntry);
@@ -320,6 +323,19 @@ structure(DelegatoPredictorTable, external = "yes") {
 }
 
 structure(CAHAStashStats, external = "yes") {
+    MachineID lookupCaMachineId(int, int);
+    bool haCheckCooldownAndCount(bool);
+    void incHaStashEligible();
+    void incHaStashSkippedNoStash();
+    void recordHaStashSent(bool, bool);
+    void recordHaStashApproved(bool, bool);
+    void recordHaStashRejected(bool);
+    void recordHaStashFallback(bool);
+    void recordCaLocalAccess(bool);
+    void recordCaStashDctHit();
+    void recordCaStashLocalHit();
+    void recordCaStashEvicted(bool);
+    int evaluateCaStashAdmission(Addr, int, Tick, Tick, bool, int, int, Addr, bool);
     int chipletForMachine(MachineID);
     void recordCaHomeMiss(int, Addr);
     void recordHaCopyBack(Addr, int, int, int, Tick, bool, bool);

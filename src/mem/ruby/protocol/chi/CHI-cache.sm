@@ -130,6 +130,9 @@ machine(MachineType:Cache, "Cache coherency protocol") :
   bool is_CA, default="false";
   int caha_chiplet_id, default="-1";
   int caha_slice_id, default="-1";
+  int ha_stash_policy := 0;
+  int ca_stash_policy := 3;
+  Cycles ca_stash_cold_cycles := 200000;
 
   // Enables direct memory transfers between SNs and RNs when the data is
   // not cache in the HN.
@@ -391,6 +394,8 @@ machine(MachineType:Cache, "Cache coherency protocol") :
     SnpAMO,                      desc="Delegato: snoop carrying atomic op", in_trans="yes";
     SnpOnce,                     desc="", in_trans="yes";
     SnpOnceFwd,                  desc="", in_trans="yes";
+    SnpStashUnique,              desc="Admit a stash and allocate a snoop TBE", in_trans="yes";
+    DeclineSnpStashUnique,       desc="Decline a stash without allocating a TBE", in_trans="yes";
     SnpStalled, desc="", in_trans="yes"; // A snoop stall triggered from the inport
     StashOnceShared,             desc="", in_trans="yes"; // Just discarding the hint
     StashOnceUnique,             desc="", in_trans="yes"; // Just discarding the hint
@@ -414,6 +419,8 @@ machine(MachineType:Cache, "Cache coherency protocol") :
     ReadReceipt,             desc="";
     RespSepData,             desc="";
     SnpResp_I,               desc="";
+    SnpResp_I_DataPull,      desc="Target CA accepted the stash";
+    StashCompData,           desc="Data for an accepted stash";
     SnpResp_I_Fwded_UC,      desc="";
     SnpResp_I_Fwded_UD_PD,   desc="";
     SnpResp_SC,              desc="";
@@ -626,6 +633,9 @@ machine(MachineType:Cache, "Cache coherency protocol") :
     UseTimeout, desc="Transition from UD_T -> UD";
     RestoreFromHazard, desc="Restore from a snoop hazard";
     TX_Data, desc="Transmit pending data messages";
+    SendSnpStashUnique, desc="Offer a writeback or clean eviction to another CA";
+    SendStashCompData, desc="Send the accepted line to the target CA";
+    SendStashCompAck, desc="Acknowledge stash data before attempting cache fill";
     MaintainCoherence, desc="Queues a WriteBack or Evict before droping the only valid copy of the block";
     FinishCleanUnique, desc="Sends acks and perform any writeback after a CleanUnique";
     FinishMakeReadUnique, desc="Return Comp or CompData to requestor at the end of MakeReadUnique";
@@ -662,6 +672,8 @@ machine(MachineType:Cache, "Cache coherency protocol") :
     // AMO residency tracking (all policies)
     bool amoFetched, default="false", desc="AMO residency: line was fetched with Unique data by an AtomicLoad";
     bool amoLocalReused, default="false", desc="AMO residency: first later local reuse has been counted";
+    bool is_stashed, default="false", desc="Installed by CHI-Stash";
+    bool stash_hit, default="false", desc="Stash line has satisfied a remote DCT";
   }
 
   // Directory entry
@@ -842,6 +854,14 @@ machine(MachineType:Cache, "Cache coherency protocol") :
     bool is_req_hazard, desc="Snoop hazard with an outstanding request";
     bool is_repl_hazard, desc="Snoop hazard with an outstanding writeback request";
     bool is_stale,      desc="Request is now stale because of a snoop hazard";
+    bool no_stash, default="false", desc="Prevent recursive stash attempts";
+    bool is_stash_fill, default="false", desc="TBE is completing a stash transfer";
+    bool stash_dirty, default="false", desc="Stash transfer carries dirty data";
+    Addr stash_victim_addr, default="0";
+    bool stash_has_victim, default="false";
+    MachineID stash_target;
+    bool stash_active, default="false", desc="HA awaiting the stash snoop response";
+    bool stash_is_cross, default="false", desc="Stash snoop crosses dies";
     bool is_snp_amo,    desc="Delegato: SnpAMO — owner executes atomic in place";
     bool is_snp_amo_return, desc="Delegato: SnpAMO for AtomicReturn (send old data to requester)";
     bool child_amo_reused,  desc="Delegato fix_2: L1D piggyback — child reported AMO reuse";
@@ -1005,7 +1025,7 @@ machine(MachineType:Cache, "Cache coherency protocol") :
   // AMO execution/delegation stats. Counts are per controller; nonzero
   // subsets identify RN-F/L1D, L2/AAN, and HN-F roles.
   AMOStats amoStats, constructor="this";
-  CAHAStashStats cahaStats, owned="yes", constructor="this, m_cache_ptr, m_TBEs_ptr, m_snpTBEs_ptr, m_replTBEs_ptr, m_is_CA, m_caha_chiplet_id, m_caha_slice_id, m_node_id_to_chiplet, MachineType_Cache, static_cast<const Cache_CacheEntry *>(nullptr), Cache_State_SC, Cache_State_UC";
+  CAHAStashStats cahaStats, owned="yes", constructor="this, m_cache_ptr, m_TBEs_ptr, m_snpTBEs_ptr, m_replTBEs_ptr, m_is_CA, m_caha_chiplet_id, m_caha_slice_id, m_machineID, m_node_id_to_chiplet, MachineType_Cache, static_cast<const Cache_CacheEntry *>(nullptr), Cache_State_SC, Cache_State_UC, Cache_State_SD, Cache_State_UD, m_ca_stash_policy == 3";
 
   // AAN BAT (bypass/admission table): first seen line rejects, later admits.
   // Staged ahead of the AAN dispatch hooks; current CHI flow instantiates it
@@ -1060,6 +1080,7 @@ machine(MachineType:Cache, "Cache coherency protocol") :
     Addr addr;
     Addr from_addr;
     int slot; // set only when unify_repl_TBEs is set
+    bool no_stash, default="false";
     bool functionalRead(Packet *pkt) { return false; }
     bool functionalRead(Packet *pkt, WriteMask &mask) { return false; }
     bool functionalWrite(Packet *pkt) { return false; }
