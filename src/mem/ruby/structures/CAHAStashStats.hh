@@ -186,10 +186,15 @@ class CAHAStashStats {
                     stats.haStashFallbackCleanDrop);
     }
 
-    void recordCaLocalAccess(bool isMiss) {
+    void recordCaLocalAccess(bool /*isMiss*/) {
         if (caElastic) {
-            ++epLocalAccesses;
-            epLocalMisses += isMiss;
+            maybeUpdateElasticQuota();
+        }
+    }
+
+    void recordCaLocalCapEvict() {
+        if (caElastic) {
+            ++epLocalCapEvicts;
             maybeUpdateElasticQuota();
         }
     }
@@ -470,13 +475,12 @@ class CAHAStashStats {
     const bool caElastic;
     int caStashWays = 14;
     int epEvents = 0;
-    int epLocalAccesses = 0;
-    int epLocalMisses = 0;
+    int epLocalCapEvicts = 0;
     int epStashDctHits = 0;
     int epStashEvictedUnused = 0;
 
     void clearCaEpoch() {
-        epEvents = epLocalAccesses = epLocalMisses = 0;
+        epEvents = epLocalCapEvicts = 0;
         epStashDctHits = epStashEvictedUnused = 0;
     }
 
@@ -486,11 +490,11 @@ class CAHAStashStats {
         }
         ++stats.caStashQuotaUpdates;
         stats.caStashQuotaSum += caStashWays;
-        if ((epLocalAccesses >= 64 && epLocalMisses * 4 >= epLocalAccesses) ||
+        if (epLocalCapEvicts >= 16 ||
             (epStashEvictedUnused >= 16 &&
              epStashEvictedUnused > epStashDctHits * 4)) {
             caStashWays = std::max(0, caStashWays - 4);
-        } else if (epLocalMisses < 32 ||
+        } else if (epLocalCapEvicts < 4 ||
                    epStashDctHits > epStashEvictedUnused) {
             caStashWays = std::min(14, caStashWays + 2);
         }

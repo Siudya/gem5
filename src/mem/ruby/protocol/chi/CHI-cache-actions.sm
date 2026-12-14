@@ -442,9 +442,13 @@ action(Initiate_Replacement, desc="") {
   }
   copyCacheAndDir(cache_entry, getDirEntry(address), tbe, initial);
 
-  if (is_CA && is_valid(cache_entry) && cache_entry.is_stashed) {
-    tbe.no_stash := true;
-    cahaStats.recordCaStashEvicted(cache_entry.stash_hit);
+  if (is_CA && is_valid(cache_entry)) {
+    if (cache_entry.is_stashed) {
+      tbe.no_stash := true;
+      cahaStats.recordCaStashEvicted(cache_entry.stash_hit);
+    } else if (ha_stash_policy > 0 && !tbe.no_stash) {
+      cahaStats.recordCaLocalCapEvict();
+    }
   }
 
   // UD_RU line needs to be written back because the upstream may be in UC state.

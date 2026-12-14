@@ -332,6 +332,7 @@ structure(CAHAStashStats, external = "yes") {
     void recordHaStashRejected(bool);
     void recordHaStashFallback(bool);
     void recordCaLocalAccess(bool);
+    void recordCaLocalCapEvict();
     void recordCaStashDctHit();
     void recordCaStashLocalHit();
     void recordCaStashEvicted(bool);
