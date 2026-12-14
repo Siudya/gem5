@@ -330,6 +330,9 @@ def create(args):
         system.realview.bootmem,
         cpus,
     )
+    for ctrl in getattr(system, "mem_ctrls", []):
+        ctrl.static_frontend_latency = args.mem_frontend_latency
+        ctrl.static_backend_latency = args.mem_backend_latency
     if use_switch_boot:
         system._ruby_cpu_port_targets = boot_cpus
     else:
@@ -399,7 +402,7 @@ def create(args):
 
     print(
         "CA-HA 32-core FS: cpu=%s l1d=%s l2=%s ca_slice=%s "
-        "d2d_lat=%d d2d_bw=%dB stash=HA:%s/CA:%s"
+        "d2d_lat=%d d2d_bw=%dB mem_frontend=%s mem_backend=%s stash=HA:%s/CA:%s"
         % (
             args.cpu,
             args.l1d_size,
@@ -407,6 +410,8 @@ def create(args):
             args.l3_size,
             args.d2d_link_latency,
             args.d2d_link_width,
+            args.mem_frontend_latency,
+            args.mem_backend_latency,
             args.ha_stash_policy,
             args.ca_stash_policy,
         )
@@ -559,6 +564,10 @@ def main():
                         help="Physical memory size (default: 8GiB)")
     parser.add_argument("--enable-dram-powerdown", action="store_true")
     parser.add_argument("--mem-channels-intlv", type=int, default=0)
+    parser.add_argument("--mem-frontend-latency", default="26.5ns",
+                        help="Static memory controller frontend latency (default: %(default)s)")
+    parser.add_argument("--mem-backend-latency", default="26.5ns",
+                        help="Static memory controller backend latency (default: %(default)s)")
 
     # Cache
     parser.add_argument("--l1d_size", type=str, default="64KiB")
@@ -576,8 +585,8 @@ def main():
     parser.add_argument("--cacheline_size", type=int, default=64)
 
     # D2D interconnect
-    parser.add_argument("--d2d-link-latency", type=int, default=100,
-                        help="Nominal cross-die D2D latency in Ruby cycles (default: 100)")
+    parser.add_argument("--d2d-link-latency", type=int, default=40,
+                        help="One-way D2D latency in Ruby cycles (default: 40, 20 ns at 2 GHz)")
     parser.add_argument("--d2d-link-width", type=int, default=64,
                         help="Cross-die D2D flit width in bytes (default: 64)")
 
