@@ -38,6 +38,7 @@ class RubyCache(SimObject):
     size = Param.MemorySize("capacity in bytes")
     assoc = Param.Int("")
     replacement_policy = Param.BaseReplacementPolicy(TreePLRURP(), "")
+    telum_stash = Param.Bool(False, "Use LRU with adaptive mid-LRU stash insertion")
     start_index_bit = Param.Int(6, "index start, default 6 for 64-byte line")
     is_icache = Param.Bool(False, "is instruction only cache")
     block_size = Param.MemorySize(

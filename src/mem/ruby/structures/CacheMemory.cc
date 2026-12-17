@@ -113,6 +113,8 @@ CacheMemory::init()
                     std::vector<AbstractCacheEntry*>(m_cache_assoc, nullptr));
     replacement_data.resize(m_cache_num_sets,
                                std::vector<ReplData>(m_cache_assoc, nullptr));
+    if (params().telum_stash)
+        telumSets.resize(m_cache_num_sets, TelumLRU(m_cache_assoc));
     // instantiate all the replacement_data here
     for (int i = 0; i < m_cache_num_sets; i++) {
         for ( int j = 0; j < m_cache_assoc; j++) {
@@ -220,7 +222,10 @@ CacheMemory::tryCacheAccess(Addr address, RubyRequestType type,
     AbstractCacheEntry* entry = lookup(address);
     if (entry != nullptr) {
         // Do we even have a tag match?
-        m_replacementPolicy_ptr->touch(entry->replacementData);
+        if (!telumSets.empty())
+            telumSets[entry->getSet()].touch(entry->getWay());
+        else
+            m_replacementPolicy_ptr->touch(entry->replacementData);
         entry->setLastAccess(curTick());
         data_ptr = &(entry->getDataBlk());
 
@@ -251,7 +256,10 @@ CacheMemory::testCacheAccess(Addr address, RubyRequestType type,
     AbstractCacheEntry* entry = lookup(address);
     if (entry != nullptr) {
         // Do we even have a tag match?
-        m_replacementPolicy_ptr->touch(entry->replacementData);
+        if (!telumSets.empty())
+            telumSets[entry->getSet()].touch(entry->getWay());
+        else
+            m_replacementPolicy_ptr->touch(entry->replacementData);
         entry->setLastAccess(curTick());
         data_ptr = &(entry->getDataBlk());
 
@@ -342,7 +350,10 @@ CacheMemory::allocate(Addr address, AbstractCacheEntry *entry)
 
             // Call reset function here to set initial value for different
             // replacement policies.
-            m_replacementPolicy_ptr->reset(entry->replacementData);
+            if (!telumSets.empty())
+                telumSets[cacheSet].touch(i);
+            else
+                m_replacementPolicy_ptr->reset(entry->replacementData);
 
             return entry;
         }
@@ -356,7 +367,10 @@ CacheMemory::deallocate(Addr address)
     DPRINTF(RubyCache, "deallocating address: %#x\n", address);
     AbstractCacheEntry* entry = lookup(address);
     assert(entry != nullptr);
-    m_replacementPolicy_ptr->invalidate(entry->replacementData);
+    if (!telumSets.empty())
+        telumSets[entry->getSet()].invalidate(entry->getWay());
+    else
+        m_replacementPolicy_ptr->invalidate(entry->replacementData);
     uint32_t cache_set = entry->getSet();
     uint32_t way = entry->getWay();
     delete entry;
@@ -372,6 +386,8 @@ CacheMemory::cacheProbe(Addr address) const
     assert(!cacheAvail(address));
 
     int64_t cacheSet = addressToCacheSet(address);
+    if (!telumSets.empty())
+        return m_cache[cacheSet][telumSets[cacheSet].victim()]->m_Address;
     std::vector<ReplaceableEntry*> candidates;
     const AbstractCacheEntry *tail = nullptr;
     for (auto *entry : m_cache[cacheSet]) {
@@ -416,7 +432,10 @@ CacheMemory::setLRU(Addr address)
 {
     auto *entry = lookup(address);
     assert(entry != nullptr);
-    entry->lowReplacementPriority = true;
+    if (!telumSets.empty())
+        telumSets[entry->getSet()].insertStash(entry->getWay());
+    else
+        entry->lowReplacementPriority = true;
 }
 
 // Sets the most recently used bit for a cache block
@@ -433,7 +452,10 @@ void
 CacheMemory::setMRU(AbstractCacheEntry *entry)
 {
     assert(entry != nullptr);
-    m_replacementPolicy_ptr->touch(entry->replacementData);
+    if (!telumSets.empty())
+        telumSets[entry->getSet()].touch(entry->getWay());
+    else
+        m_replacementPolicy_ptr->touch(entry->replacementData);
     entry->lowReplacementPriority = false;
     entry->setLastAccess(curTick());
 }
@@ -446,7 +468,9 @@ CacheMemory::setMRU(Addr address, int occupancy)
         // m_use_occupancy can decide whether we are using WeightedLRU
         // replacement policy. Depending on different replacement policies,
         // use different touch() function.
-        if (m_use_occupancy) {
+        if (!telumSets.empty()) {
+            telumSets[entry->getSet()].touch(entry->getWay());
+        } else if (m_use_occupancy) {
             static_cast<replacement_policy::WeightedLRU*>(
                 m_replacementPolicy_ptr)->touch(
                 entry->replacementData, occupancy);

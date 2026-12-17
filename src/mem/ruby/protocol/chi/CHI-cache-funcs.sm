@@ -1215,7 +1215,8 @@ void prepareRequestRetry(TBE tbe, CHIRequestMsg & out_msg) {
   out_msg.accSize := tbe.pendReqAccSize;
   out_msg.type := tbe.pendReqType;
   if (tbe.pendReqType == CHIRequestType:WriteBackFull ||
-      tbe.pendReqType == CHIRequestType:WriteEvictFull) {
+      tbe.pendReqType == CHIRequestType:WriteEvictFull ||
+      tbe.pendReqType == CHIRequestType:WriteEvictOrEvict) {
     out_msg.no_stash := tbe.no_stash;
   }
   out_msg.Destination := tbe.pendReqDest;
@@ -1551,7 +1552,7 @@ void setDataToBeStates(TBE tbe) {
   tbe.dataToBeSharedClean := false;
 }
 
-void queueHaStash(TBE tbe) {
+void selectHaStash(TBE tbe) {
   cahaStats.incHaStashEligible();
   if (tbe.no_stash) {
     cahaStats.incHaStashSkippedNoStash();
@@ -1564,13 +1565,26 @@ void queueHaStash(TBE tbe) {
       }
       MachineID target := cahaStats.lookupCaMachineId(target_die, caha_slice_id);
       bool cross_die := target_die != caha_chiplet_id;
-      if (target.isValid() && cahaStats.haCheckCooldownAndCount(cross_die)) {
+      // Telum insertion pairs with static HA policies, without feedback throttling.
+      if (target.isValid() &&
+          (ca_stash_policy == 4 || cahaStats.haCheckCooldownAndCount(cross_die))) {
         tbe.stash_target := target;
         tbe.stash_is_cross := cross_die;
         tbe.stash_active := true;
-        tbe.actions.push(Event:SendSnpStashUnique);
       }
     }
+  }
+}
+
+// For CA copybacks the HA's response determines whether to send any data.
+void queueCopyBack(TBE tbe, bool read_array) {
+  tbe.actions.push(Event:SendWriteBackOrWriteEvict);
+  if (read_array) {
+    tbe.actions.pushNB(Event:DataArrayRead);
+  }
+  if (!is_CA) {
+    tbe.actions.push(Event:WriteBEPipe);
+    tbe.actions.push(Event:SendWBData);
   }
 }
 
@@ -1820,6 +1834,8 @@ Event reqToEvent(CHIRequestType type, bool is_prefetch) {
     return Event:WriteBackFull;
   } else if (type == CHIRequestType:WriteEvictFull) {
     return Event:WriteEvictFull;
+  } else if (type == CHIRequestType:WriteEvictOrEvict) {
+    return Event:WriteEvictOrEvict;
   } else if (type == CHIRequestType:WriteCleanFull) {
     return Event:WriteCleanFull;
   } else if (type == CHIRequestType:WriteUniquePtl) {

@@ -805,6 +805,15 @@ transition({UD_RU, UC_RU, RU, UD_RSD, SD_RSD, RSD, RUSD}, {WriteBackFull, WriteC
   ProcessNextState;
 }
 
+// The cacheless HA may already have invalidated the source via a snoop.
+// Serialize even a stale offer until its no-data CompAck arrives.
+transition({I, RU, RSC, RSD, RUSC, RUSD}, WriteEvictOrEvict, BUSY_BLKD) {
+  Initiate_Request;
+  Initiate_WriteEvictOrEvict;
+  Pop_ReqRdyQueue;
+  ProcessNextState;
+}
+
 transition({UD_RU, UC_RU, RU}, WriteEvictFull, BUSY_BLKD) {
   Initiate_Request;
   Initiate_CopyBack;
@@ -1006,7 +1015,7 @@ transition({BUSY_BLKD,BUSY_INTR},
             Load, Store, AtomicLoad, AtomicStore, Prefetch,
             MakeReadUnique,
             WriteBackFull, WriteBackFull_Stale,
-            WriteEvictFull, WriteEvictFull_Stale,
+            WriteEvictFull, WriteEvictFull_Stale, WriteEvictOrEvict,
             WriteCleanFull, WriteCleanFull_Stale,
             Evict, Evict_Stale,
             WriteUnique,WriteUniquePtl_PoC,

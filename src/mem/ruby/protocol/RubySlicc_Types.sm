@@ -340,6 +340,10 @@ structure(CAHAStashStats, external = "yes") {
     int chipletForMachine(MachineID);
     void recordCaHomeMiss(int, Addr);
     void recordHaCopyBack(Addr, int, int, int, Tick, bool, bool);
+    void recordHaEviction(Addr, int, int, int, Tick, bool, bool);
+    void incHaWriteEvictOrEvict();
+    void incHaWriteEvictOrEvictData();
+    void incHaWriteEvictOrEvictDrop();
     void recordCaDownstreamEviction(Addr, int, bool, bool);
     void incCaReadHits();
     void incCaReadMisses();

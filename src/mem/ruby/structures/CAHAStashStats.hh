@@ -120,6 +120,12 @@ class CAHAStashStats {
             if (isDirty) ++stats.haEvictLocalWBFull;
             else ++stats.haEvictLocalWEFull;
         }
+        recordHaEviction(lineAddr, srcDie, haDie, sliceId, tick, isDirty, otherSharer);
+    }
+
+    void recordHaEviction(Addr lineAddr, int srcDie, int haDie, int sliceId,
+                          Tick tick, bool isDirty, bool otherSharer) {
+        const bool remote = srcDie != haDie;
         if (otherSharer) {
             ++stats.haEvictPeerAlreadyCached;
         } else {
@@ -141,6 +147,10 @@ class CAHAStashStats {
         caStashWays = 14;
         clearCaEpoch();
     }
+
+    void incHaWriteEvictOrEvict() { ++stats.haWriteEvictOrEvict; }
+    void incHaWriteEvictOrEvictData() { ++stats.haWriteEvictOrEvictData; }
+    void incHaWriteEvictOrEvictDrop() { ++stats.haWriteEvictOrEvictDrop; }
 
     void incHaStashEligible() { ++stats.haStashEligible; }
     void incHaStashSkippedNoStash() { ++stats.haStashSkippedNoStash; }
@@ -243,6 +253,10 @@ class CAHAStashStats {
         if (freeSnpTbes <= 2) {
             return reject(stats.caStashRejectedSnpTBEReserve);
         }
+        // Telum changes insertion only. Use the same resource checks
+        // and unfiltered victim selection as naive admission.
+        if (caPolicy == 4)
+            caPolicy = 0;
         const auto set = scanCaSet(lineAddr, now, coldTicks,
                                    caPolicy >= 2 && freeReplTbes > 2);
         if (set.invalidWays > 0) {
@@ -349,8 +363,8 @@ class CAHAStashStats {
             if (localHome) ++stats.caEvictLocalWBFull;
             else ++stats.caEvictRemoteWBFull;
         } else {
-            if (localHome) ++stats.caEvictLocalWEFull;
-            else ++stats.caEvictRemoteWEFull;
+            if (localHome) ++stats.caWriteEvictOrEvictLocal;
+            else ++stats.caWriteEvictOrEvictRemote;
         }
     }
     void incCaReadHits() { ++stats.caReadHits; }
@@ -518,6 +532,11 @@ class CAHAStashStats {
         ADD_STAT(caEvictRemoteWEFull, "caEvictRemoteWEFull count"),
         ADD_STAT(caEvictLocalCleanShared, "caEvictLocalCleanShared count"),
         ADD_STAT(caEvictRemoteCleanShared, "caEvictRemoteCleanShared count"),
+        ADD_STAT(caWriteEvictOrEvictLocal, "Clean CA offers to a local HA"),
+        ADD_STAT(caWriteEvictOrEvictRemote, "Clean CA offers to a remote HA"),
+        ADD_STAT(haWriteEvictOrEvict, "Clean CA offers processed, including stale offers"),
+        ADD_STAT(haWriteEvictOrEvictData, "Complete clean lines received for WriteEvictOrEvict"),
+        ADD_STAT(haWriteEvictOrEvictDrop, "WriteEvictOrEvict completed without requesting data"),
         ADD_STAT(haEvictRemoteWBFull, "haEvictRemoteWBFull count"),
         ADD_STAT(haEvictRemoteWEFull, "haEvictRemoteWEFull count"),
         ADD_STAT(haEvictRemoteEvict, "haEvictRemoteEvict count"),
@@ -607,6 +626,11 @@ class CAHAStashStats {
       statistics::Scalar caEvictRemoteWEFull;
       statistics::Scalar caEvictLocalCleanShared;
       statistics::Scalar caEvictRemoteCleanShared;
+      statistics::Scalar caWriteEvictOrEvictLocal;
+      statistics::Scalar caWriteEvictOrEvictRemote;
+      statistics::Scalar haWriteEvictOrEvict;
+      statistics::Scalar haWriteEvictOrEvictData;
+      statistics::Scalar haWriteEvictOrEvictDrop;
       statistics::Scalar haEvictRemoteWBFull;
       statistics::Scalar haEvictRemoteWEFull;
       statistics::Scalar haEvictRemoteEvict;

@@ -56,6 +56,7 @@
 #include "mem/ruby/slicc_interface/AbstractCacheEntry.hh"
 #include "mem/ruby/slicc_interface/RubySlicc_ComponentMapping.hh"
 #include "mem/ruby/structures/BankedArray.hh"
+#include "mem/ruby/structures/TelumLRU.hh"
 #include "mem/ruby/structures/ALUFreeListArray.hh"
 #include "mem/ruby/system/CacheRecorder.hh"
 #include "params/RubyCache.hh"
@@ -70,7 +71,7 @@ namespace ruby
 class CacheMemory : public SimObject
 {
   public:
-    typedef RubyCacheParams Params;
+    PARAMS(RubyCache);
     typedef std::shared_ptr<replacement_policy::ReplacementData> ReplData;
     CacheMemory(const Params &p);
     ~CacheMemory();
@@ -189,6 +190,8 @@ class CacheMemory : public SimObject
     // The second index is the the amount associativity.
     std::unordered_map<Addr, int> m_tag_index;
     std::vector<std::vector<AbstractCacheEntry*> > m_cache;
+
+    std::vector<TelumLRU> telumSets;
 
     /** We use the replacement policies from the Classic memory system. */
     replacement_policy::Base *m_replacementPolicy_ptr;

@@ -413,7 +413,8 @@ action(RestoreFromHazard, desc="") {
     tbe.is_stale := (tbe.dataValid && tbe.dataDirty) == false;
   } else if (hazard_tbe.pendReqType == CHIRequestType:WriteEvictFull) {
     tbe.is_stale := (tbe.dataValid && tbe.dataUnique) == false;
-  } else if (hazard_tbe.pendReqType == CHIRequestType:Evict) {
+  } else if (hazard_tbe.pendReqType == CHIRequestType:Evict ||
+             hazard_tbe.pendReqType == CHIRequestType:WriteEvictOrEvict) {
     tbe.is_stale := tbe.dataValid == false;
   } else if (hazard_tbe.pendReqType == CHIRequestType:CleanUnique) {
     tbe.is_stale := tbe.dataValid == false;
@@ -1922,6 +1923,38 @@ action(Initiate_AtomicNoReturn_Miss, desc="") {
   tbe.actions.pushNB(Event:TagArrayWrite);
 }
 
+action(Initiate_WriteEvictOrEvict, desc="Decide before requesting clean data") {
+  assert(is_HN && !alloc_on_writeback);
+  cahaStats.incHaWriteEvictOrEvict();
+  bool present := tbe.dir_sharers.isElement(tbe.requestor);
+  if (present) {
+    bool shared := tbe.dir_sharers.count() > 1;
+    int src_die := cahaStats.chipletForMachine(tbe.requestor);
+    if (src_die >= 0) {
+      cahaStats.recordHaEviction(address, src_die, caha_chiplet_id,
+                                 caha_slice_id, curTick(), false, shared);
+    }
+    if (ha_stash_policy > 0 && !shared) {
+      selectHaStash(tbe);
+    }
+  }
+  if (tbe.stash_active) {
+    tbe.expected_req_resp.addExpectedDataType(CHIDataType:CBWrData_UC);
+    tbe.expected_req_resp.addExpectedDataType(CHIDataType:CBWrData_SC);
+    tbe.actions.pushNB(Event:SendCompDBIDResp);
+    tbe.actions.pushNB(Event:WriteFEPipe);
+    tbe.actions.push(Event:SendSnpStashUnique);
+  } else {
+    cahaStats.incHaWriteEvictOrEvictDrop();
+    // CompAck closes the eviction, it must not reinstate the evicting CA.
+    tbe.updateDirOnCompAck := false;
+    tbe.expected_req_resp.addExpectedRespType(CHIResponseType:CompAck);
+    tbe.actions.pushNB(Event:SendCompIResp);
+    tbe.actions.push(Event:TagArrayWrite);
+  }
+  tbe.expected_req_resp.setExpectedCount(1);
+}
+
 action(Initiate_CopyBack, desc="") {
   if (is_HN && caha_chiplet_id >= 0 &&
       (tbe.reqType == CHIRequestType:WriteBackFull ||
@@ -2005,13 +2038,11 @@ action(Initiate_Evict, desc="") {
     // last sharer and we also don't have a copy the line, so we also need to
     // send an eviction downstream
     if (tbe.dataUnique) {
-      // we need to send a WriteEvictFull so need the upstream data before
+      // A unique copy may need to supply data, so retrieve it before
       // we ack the evict
       tbe.actions.push(Event:SendSnpOnce);
       tbe.actions.push(Event:SendCompIResp);
-      tbe.actions.push(Event:SendWriteBackOrWriteEvict);
-      tbe.actions.push(Event:WriteBEPipe);
-      tbe.actions.push(Event:SendWBData);
+      queueCopyBack(tbe, false);
     } else {
       tbe.actions.push(Event:SendEvict);
       tbe.actions.push(Event:SendCompIResp);
@@ -2036,7 +2067,10 @@ action(Initiate_MaintainCoherence, desc="") {
           tbe.dir_sharers.isEmpty() &&
           (tbe.reqType == CHIRequestType:WriteBackFull ||
            tbe.reqType == CHIRequestType:WriteEvictFull)) {
-        queueHaStash(tbe);
+        selectHaStash(tbe);
+        if (tbe.stash_active) {
+          tbe.actions.push(Event:SendSnpStashUnique);
+        }
       }
       if (!tbe.stash_active && tbe.dataDirty && !has_non_ex_owner) {
         queueHaDramWriteback(tbe);
@@ -2044,9 +2078,7 @@ action(Initiate_MaintainCoherence, desc="") {
     } else {
       if (tbe.dir_sharers.isEmpty() && (tbe.dataDirty || tbe.dataUnique)) {
         assert(!has_non_ex_owner);
-        tbe.actions.push(Event:SendWriteBackOrWriteEvict);
-        tbe.actions.push(Event:WriteBEPipe);
-        tbe.actions.push(Event:SendWBData);
+        queueCopyBack(tbe, false);
       } else if (tbe.dataDirty && !has_non_ex_owner) {
         assert(!tbe.dir_sharers.isEmpty());
         tbe.actions.push(Event:SendWriteClean);
@@ -2159,7 +2191,11 @@ action(Initiate_SnpOnce, desc="") {
 action(Initiate_Replacement_Evict_BackInvalidte, desc="") {
   assert(is_HN == false);
   tbe.actions.push(Event:SendSnpCleanInvalid);
-  tbe.actions.push(Event:SendEvict);
+  if (is_CA) {
+    queueCopyBack(tbe, true);
+  } else {
+    tbe.actions.push(Event:SendEvict);
+  }
   tbe.dataToBeInvalid := true;
   tbe.actions.pushNB(Event:TagArrayWrite);
 }
@@ -2167,7 +2203,11 @@ action(Initiate_Replacement_Evict_BackInvalidte, desc="") {
 action(Initiate_Replacement_Evict, desc="") {
   assert(is_HN == false);
   assert(tbe.dir_sharers.isEmpty());
-  tbe.actions.push(Event:SendEvict);
+  if (is_CA) {
+    queueCopyBack(tbe, true);
+  } else {
+    tbe.actions.push(Event:SendEvict);
+  }
   tbe.dataToBeInvalid := true;
   tbe.actions.pushNB(Event:TagArrayWrite);
 }
@@ -2185,12 +2225,12 @@ action(Initiate_Replacement_WB_BackInvalidate, desc="") {
     if (tbe.dataDirty || tbe.dataMaybeDirtyUpstream) {
       tbe.actions.push(Event:SendWriteNoSnp);
     }
+    tbe.actions.pushNB(Event:DataArrayRead);
+    tbe.actions.push(Event:WriteBEPipe);
+    tbe.actions.push(Event:SendWBData);
   } else {
-    tbe.actions.push(Event:SendWriteBackOrWriteEvict);
+    queueCopyBack(tbe, true);
   }
-  tbe.actions.pushNB(Event:DataArrayRead);
-  tbe.actions.push(Event:WriteBEPipe);
-  tbe.actions.push(Event:SendWBData);
   tbe.dataToBeInvalid := true;
 
   tbe.actions.pushNB(Event:TagArrayWrite);
@@ -2198,19 +2238,20 @@ action(Initiate_Replacement_WB_BackInvalidate, desc="") {
 
 action(Initiate_Replacement_WB, desc="") {
   tbe.actions.push(Event:WriteFEPipe);
-  if (is_HN) {
-    assert(tbe.dataDirty);
-    tbe.actions.push(Event:SendWriteNoSnp);
-  } else if (tbe.dir_sharers.isEmpty()) {
+  if (!is_HN && tbe.dir_sharers.isEmpty()) {
     assert(tbe.dataDirty || tbe.dataUnique);
-    tbe.actions.push(Event:SendWriteBackOrWriteEvict);
+    queueCopyBack(tbe, true);
   } else {
     assert(tbe.dataDirty);
-    tbe.actions.push(Event:SendWriteClean);
+    if (is_HN) {
+      tbe.actions.push(Event:SendWriteNoSnp);
+    } else {
+      tbe.actions.push(Event:SendWriteClean);
+    }
+    tbe.actions.pushNB(Event:DataArrayRead);
+    tbe.actions.push(Event:WriteBEPipe);
+    tbe.actions.push(Event:SendWBData);
   }
-  tbe.actions.pushNB(Event:DataArrayRead);
-  tbe.actions.push(Event:WriteBEPipe);
-  tbe.actions.push(Event:SendWBData);
   tbe.dataToBeInvalid := true;
   tbe.actions.pushNB(Event:TagArrayWrite);
 }
@@ -2443,12 +2484,14 @@ action(Send_WriteBackOrWriteEvict, desc="") {
          (tbe.dir_ownerIsExcl && tbe.dataUnique && tbe.dataDirty));
   assert(is_HN == false);
 
-  assert(tbe.dataUnique || tbe.dataDirty);
+  assert(is_CA || tbe.dataUnique || tbe.dataDirty);
   assert(tbe.dir_sharers.isEmpty());
 
   enqueue(reqOutPort, CHIRequestMsg, request_latency) {
     if (tbe.dataDirty) {
       prepareRequest(tbe, CHIRequestType:WriteBackFull, out_msg);
+    } else if (is_CA) {
+      prepareRequest(tbe, CHIRequestType:WriteEvictOrEvict, out_msg);
     } else {
       prepareRequest(tbe, CHIRequestType:WriteEvictFull, out_msg);
     }
@@ -2462,6 +2505,9 @@ action(Send_WriteBackOrWriteEvict, desc="") {
     }
   }
   clearExpectedReqResp(tbe);
+  if (tbe.pendReqType == CHIRequestType:WriteEvictOrEvict) {
+    tbe.expected_req_resp.addExpectedRespType(CHIResponseType:Comp_I);
+  }
   tbe.expected_req_resp.addExpectedRespType(CHIResponseType:CompDBIDResp);
   tbe.expected_req_resp.setExpectedCount(1);
 }
@@ -3287,6 +3333,9 @@ action(UpdateDirState_FromReqDataResp, desc="") {
   // only perform the update once we received all chunks
   if (tbe.expected_req_resp.hasReceivedData()) {
     assert(tbe.dataBlkValid.isFull());
+    if (tbe.reqType == CHIRequestType:WriteEvictOrEvict) {
+      cahaStats.incHaWriteEvictOrEvictData();
+    }
     peek(datInPort, CHIDataMsg) {
 
       if (in_msg.type == CHIDataType:CBWrData_UC) {
@@ -3483,7 +3532,10 @@ action(UpdateDataState_FromReqDataResp, desc="") {
         tbe.dataValid := true;
 
       } else if (in_msg.type == CHIDataType:CBWrData_SC) {
-        // stale WB, nothing to do ??
+        if (tbe.reqType == CHIRequestType:WriteEvictOrEvict) {
+          assert(tbe.stash_active && tbe.dir_sharers.isEmpty());
+          tbe.dataValid := true;
+        }
 
       } else if (in_msg.type == CHIDataType:CBWrData_UD_PD) {
         assert(tbe.dataUnique);
@@ -3724,6 +3776,16 @@ action(Receive_ReqResp, desc="") {
         error("Received unexpected message");
       }
       assert(in_msg.stale == tbe.is_stale);
+      if (is_CA && (tbe.pendReqType == CHIRequestType:WriteEvictOrEvict ||
+                    tbe.pendReqType == CHIRequestType:WriteBackFull)) {
+        if (in_msg.type == CHIResponseType:Comp_I) {
+          tbe.txnId := in_msg.dbid;
+          tbe.actions.pushFront(Event:SendCompAck);
+        } else if (in_msg.type == CHIResponseType:CompDBIDResp) {
+          tbe.actions.pushFront(Event:SendWBData);
+          tbe.actions.pushFront(Event:WriteBEPipe);
+        }
+      }
     }
   }
 }
@@ -4310,7 +4372,12 @@ action(Send_CompI, desc="") {
     // downstream SendEvict -> Comp_I) may have already invalidated the upstream
     // requestor and cleared it from dir_sharers; treat the response as stale.
     if (tbe.dir_sharers.isElement(tbe.requestor)) {
-      assert((tbe.dir_ownerExists == false) || (tbe.dir_owner != tbe.requestor));
+      if (tbe.dir_ownerExists && tbe.dir_owner == tbe.requestor) {
+        assert(tbe.reqType == CHIRequestType:WriteEvictOrEvict && tbe.dir_ownerIsExcl);
+        tbe.dir_ownerExists := false;
+        tbe.dir_ownerIsExcl := false;
+        tbe.dataMaybeDirtyUpstream := false;
+      }
       tbe.dir_sharers.remove(tbe.requestor);
     } else {
       is_stale_resp := true;

@@ -66,6 +66,7 @@ enumeration(CHIRequestType, desc="") {
   WriteBackFull;
   WriteCleanFull;
   WriteEvictFull;
+  WriteEvictOrEvict;
   WriteUniquePtl;
   WriteUniqueFull;
   WriteUniqueZero;

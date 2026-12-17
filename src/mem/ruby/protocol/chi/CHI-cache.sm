@@ -373,6 +373,7 @@ machine(MachineType:Cache, "Cache coherency protocol") :
     Evict,                       desc="", in_trans="yes";
     WriteBackFull,               desc="", in_trans="yes";
     WriteEvictFull,              desc="", in_trans="yes";
+    WriteEvictOrEvict,           desc="Clean CA victim with optional data", in_trans="yes";
     WriteCleanFull,              desc="", in_trans="yes";
     WriteUnique,                 desc="", in_trans="yes";
     WriteUniquePtl_PoC,          desc="", in_trans="yes";
@@ -540,7 +541,7 @@ machine(MachineType:Cache, "Cache coherency protocol") :
     SendRespSepData,      desc="Send RespSepData for a DMT request";
 
     // Send a write request downstream.
-    SendWriteBackOrWriteEvict, out_trans="yes", desc="Send a WriteBackFull (if line is UD or SD) or WriteEvictFull (if UC)";
+    SendWriteBackOrWriteEvict, out_trans="yes", desc="Write back dirty data or offer a clean victim";
     SendWriteClean,            out_trans="yes", desc="Send a WriteCleanFull";
     SendWriteNoSnp,            out_trans="yes", desc="Send a WriteNoSnp for a full line";
     SendWriteNoSnpPartial,     out_trans="yes", desc="Send a WriteNoSnpPtl";
