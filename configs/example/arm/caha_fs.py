@@ -388,7 +388,7 @@ def create(args):
             cntrl.cache_block_size_bits = block_size_bits
             cntrl.hnf_chiplet_id = node_id_to_chiplet[version]
             cntrl.node_id_to_chiplet = node_id_to_chiplet
-            cntrl.ha_stash_policy = {"none": 0, "local": 1, "system": 2}[args.ha_stash_policy]
+            cntrl.ha_stash_policy = {"none": 0, "local": 1, "system": 2, "dynamic": 3}[args.ha_stash_policy]
             cntrl.ca_stash_policy = {"naive": 0, "invalid": 1, "cold": 2, "elastic": 3, "telum": 4}[args.ca_stash_policy]
             cntrl.ca_stash_cold_cycles = args.stash_cold_cycles
 
@@ -396,7 +396,7 @@ def create(args):
         for cntrl in ca.getAllControllers():
             cntrl.hnf_amo_policy = 0
             cntrl.cache_block_size_bits = block_size_bits
-            cntrl.ha_stash_policy = {"none": 0, "local": 1, "system": 2}[args.ha_stash_policy]
+            cntrl.ha_stash_policy = {"none": 0, "local": 1, "system": 2, "dynamic": 3}[args.ha_stash_policy]
             cntrl.ca_stash_policy = {"naive": 0, "invalid": 1, "cold": 2, "elastic": 3, "telum": 4}[args.ca_stash_policy]
             cntrl.ca_stash_cold_cycles = args.stash_cold_cycles
             cntrl.cache.telum_stash = args.ca_stash_policy == "telum"
@@ -580,7 +580,7 @@ def main():
     parser.add_argument("--l1i_assoc", type=int, default=4)
     parser.add_argument("--l2_assoc", type=int, default=8)
     parser.add_argument("--l3_assoc", type=int, default=16)
-    parser.add_argument("--ha-stash-policy", choices=("none", "local", "system"), default="none")
+    parser.add_argument("--ha-stash-policy", choices=("none", "local", "system", "dynamic"), default="none")
     parser.add_argument("--ca-stash-policy", choices=("naive", "invalid", "cold", "elastic", "telum"), default="elastic")
     parser.add_argument("--stash-cold-cycles", type=int, default=200000)
     parser.add_argument("--cacheline_size", type=int, default=64)
@@ -593,6 +593,8 @@ def main():
 
     Ruby.define_options(parser)
     args = parser.parse_args()
+    if args.ha_stash_policy == "dynamic" and args.ca_stash_policy != "telum":
+        parser.error("dynamic HA Stash requires --ca-stash-policy telum")
 
     if args.bare_metal:
         if args.kernel:

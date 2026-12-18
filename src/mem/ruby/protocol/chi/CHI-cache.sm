@@ -862,6 +862,9 @@ machine(MachineType:Cache, "Cache coherency protocol") :
     bool stash_has_victim, default="false";
     MachineID stash_target;
     bool stash_active, default="false", desc="HA awaiting the stash snoop response";
+    Tick feedbackStart, default="0", desc="HA issue tick for a demand read or stash probe";
+    bool sampleDemand, default="false", desc="Waiting for the requesting CA's CompAck";
+    bool sampleDct, default="false", desc="Demand is served by the opposite die";
     bool stash_is_cross, default="false", desc="Stash snoop crosses dies";
     bool is_snp_amo,    desc="Delegato: SnpAMO — owner executes atomic in place";
     bool is_snp_amo_return, desc="Delegato: SnpAMO for AtomicReturn (send old data to requester)";

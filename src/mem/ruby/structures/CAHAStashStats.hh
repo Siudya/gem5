@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <vector>
 #include "mem/ruby/structures/CacheMemory.hh"
+#include "mem/ruby/structures/CAHAStashPolicy.hh"
 #include "mem/ruby/common/MachineID.hh"
 #include "mem/ruby/common/IntVec.hh"
 #include "mem/ruby/slicc_interface/AbstractCacheEntry.hh"
@@ -152,6 +153,49 @@ class CAHAStashStats {
     void incHaWriteEvictOrEvictData() { ++stats.haWriteEvictOrEvictData; }
     void incHaWriteEvictOrEvictDrop() { ++stats.haWriteEvictOrEvictDrop; }
 
+    bool selectCrossDieStash() {
+        const bool wasEnabled = policy.enabled;
+        bool offer = policy.select();
+        ++stats.haDynamicCandidates;
+        if (offer) {
+            ++stats.haDynamicOffers;
+            if (wasEnabled)
+                ++stats.haDynamicSystemOffers;
+        }
+        if (!wasEnabled) {
+            ++(offer ? stats.haDynamicProbes : stats.haDynamicSuppressed);
+        }
+        if (policy.atBoundary()) {
+            ++stats.haDynamicWindows;
+            ++(policy.enabled ? stats.haDynamicSystemWindows :
+                                stats.haDynamicLocalWindows);
+        }
+        if (policy.enabled != wasEnabled) {
+            ++(policy.enabled ? stats.haDynamicEnables : stats.haDynamicDisables);
+        }
+        return offer;
+    }
+
+    void observeDemand(bool dct, Tick ticks) {
+        policy.demand(dct, ticks);
+        ++(dct ? stats.haDynamicDctSamples : stats.haDynamicDdrSamples);
+        (dct ? stats.haDynamicDctTicks : stats.haDynamicDdrTicks) += ticks;
+    }
+
+    void observeAdmission(bool pull, Tick ticks, int hint) {
+        policy.response(pull, ticks, hint);
+        ++stats.haDynamicResponses;
+        stats.haDynamicResponseTicks += ticks;
+        if (pull) ++stats.haDynamicAcceptedResponses;
+        else ++stats.haDynamicRejectedResponses;
+        if (hint == StashReuse::High) ++stats.haDynamicUsefulHints;
+        else if (hint == StashReuse::Low) ++stats.haDynamicLowReuseHints;
+        else ++stats.haDynamicUnknownHints;
+    }
+
+    void observeReuse(bool hit) { reuse.observe(hit); }
+    int reuseHint() const { return reuse.hint; }
+
     void incHaStashEligible() { ++stats.haStashEligible; }
     void incHaStashSkippedNoStash() { ++stats.haStashSkippedNoStash; }
 
@@ -174,17 +218,29 @@ class CAHAStashStats {
         ++stats.haStashApprovedTotal;
         ++(isCrossDie ? stats.haStashApprovedCrossDie :
                        stats.haStashApprovedLocal);
+        ++(isDirty ? stats.haStashApprovedFromWB : stats.haStashApprovedFromWE);
+        if (isCrossDie) {
+            ++(isDirty ? stats.haStashApprovedCrossDieDirty :
+                         stats.haStashApprovedCrossDieClean);
+        } else {
+            ++(isDirty ? stats.haStashApprovedLocalDirty :
+                         stats.haStashApprovedLocalClean);
+        }
         if (isDirty) {
             ++stats.haStashSavedDramWrites;
         }
+        ++stats.haStashDataLines;
+        if (isCrossDie) ++stats.haStashDataLinesCrossDie;
         if (isCrossDie) {
             haCrossDieExp = 0;
             haCrossDieSkip = 0;
         }
     }
 
-    void recordHaStashRejected(bool isCrossDie) {
+    void recordHaStashRejected(bool isCrossDie, bool isDirty) {
         ++stats.haStashRejectedTotal;
+        ++(isCrossDie ? stats.haStashRejectedCrossDie : stats.haStashRejectedLocal);
+        ++(isDirty ? stats.haStashRejectedFromWB : stats.haStashRejectedFromWE);
         if (isCrossDie) {
             haCrossDieExp = std::min(6, haCrossDieExp + 1);
             haCrossDieSkip = 1 << haCrossDieExp;
@@ -484,6 +540,8 @@ class CAHAStashStats {
         std::array<std::optional<Addr>, 3> victims;
     };
     std::function<CaSet(Addr, Tick, Tick, bool)> scanCaSet;
+    StashPolicy policy;
+    StashReuse reuse;
     int haCrossDieExp = 0;
     int haCrossDieSkip = 0;
     const bool caElastic;
@@ -569,6 +627,27 @@ class CAHAStashStats {
         ADD_STAT(haStashProbeNoSafeSlot, "haStashProbeNoSafeSlot count"),
         ADD_STAT(haStashProbeSumInvalidWays, "haStashProbeSumInvalidWays count"),
         ADD_STAT(haStashProbeSumCleanReplicaNoSharerWays, "haStashProbeSumCleanReplicaNoSharerWays count"),
+        ADD_STAT(haDynamicProbes, "Extra cross-die offers sampled in Local mode"),
+        ADD_STAT(haDynamicCandidates, "Dynamic cross-die candidates considered"),
+        ADD_STAT(haDynamicOffers, "Dynamic cross-die offers sent, including probes"),
+        ADD_STAT(haDynamicSystemOffers, "Dynamic cross-die offers sent while System mode is enabled"),
+        ADD_STAT(haDynamicSuppressed, "Cross-die offers suppressed in Local mode"),
+        ADD_STAT(haDynamicWindows, "Completed cross-die decision windows"),
+        ADD_STAT(haDynamicSystemWindows, "Completed windows selecting System-Stash"),
+        ADD_STAT(haDynamicLocalWindows, "Completed windows selecting Local-Stash"),
+        ADD_STAT(haDynamicEnables, "Window transitions from Local to System"),
+        ADD_STAT(haDynamicDisables, "Window transitions from System to Local"),
+        ADD_STAT(haDynamicDdrSamples, "Completed DDR reads from HA-local requesters"),
+        ADD_STAT(haDynamicDdrTicks, "Total DDR read-to-CompAck ticks"),
+        ADD_STAT(haDynamicDctSamples, "Completed remote DCT reads from HA-local requesters"),
+        ADD_STAT(haDynamicDctTicks, "Total remote DCT snoop-to-CompAck ticks"),
+        ADD_STAT(haDynamicResponses, "Cross-die Stash admission responses"),
+        ADD_STAT(haDynamicAcceptedResponses, "Cross-die Stash responses accepting data"),
+        ADD_STAT(haDynamicRejectedResponses, "Cross-die Stash responses rejecting data"),
+        ADD_STAT(haDynamicResponseTicks, "Total cross-die Stash snoop-to-response ticks"),
+        ADD_STAT(haDynamicUsefulHints, "Cross-die responses reporting high target CA reuse"),
+        ADD_STAT(haDynamicLowReuseHints, "Cross-die responses reporting low target CA reuse"),
+        ADD_STAT(haDynamicUnknownHints, "Cross-die responses without a resolved reuse hint"),
         ADD_STAT(haStashEligible, "haStashEligible count"),
         ADD_STAT(haStashSkippedNoStash, "haStashSkippedNoStash count"),
         ADD_STAT(haStashSkippedCooldown, "haStashSkippedCooldown count"),
@@ -580,10 +659,22 @@ class CAHAStashStats {
         ADD_STAT(haStashApprovedTotal, "haStashApprovedTotal count"),
         ADD_STAT(haStashApprovedLocal, "haStashApprovedLocal count"),
         ADD_STAT(haStashApprovedCrossDie, "haStashApprovedCrossDie count"),
+        ADD_STAT(haStashApprovedFromWB, "Approved dirty Stash lines"),
+        ADD_STAT(haStashApprovedFromWE, "Approved clean Stash lines"),
+        ADD_STAT(haStashApprovedLocalDirty, "Approved dirty Local-Stash lines"),
+        ADD_STAT(haStashApprovedLocalClean, "Approved clean Local-Stash lines"),
+        ADD_STAT(haStashApprovedCrossDieDirty, "Approved dirty System-Stash lines"),
+        ADD_STAT(haStashApprovedCrossDieClean, "Approved clean System-Stash lines"),
         ADD_STAT(haStashRejectedTotal, "haStashRejectedTotal count"),
+        ADD_STAT(haStashRejectedLocal, "Rejected Local-Stash offers"),
+        ADD_STAT(haStashRejectedCrossDie, "Rejected System-Stash offers"),
+        ADD_STAT(haStashRejectedFromWB, "Rejected dirty Stash offers"),
+        ADD_STAT(haStashRejectedFromWE, "Rejected clean Stash offers"),
         ADD_STAT(haStashFallbackDramWrite, "haStashFallbackDramWrite count"),
         ADD_STAT(haStashFallbackCleanDrop, "haStashFallbackCleanDrop count"),
         ADD_STAT(haStashSavedDramWrites, "haStashSavedDramWrites count"),
+        ADD_STAT(haStashDataLines, "Accepted Stash data lines"),
+        ADD_STAT(haStashDataLinesCrossDie, "Accepted cross-die Stash data lines"),
         ADD_STAT(caStashRecvTotal, "caStashRecvTotal count"),
         ADD_STAT(caStashApprovedTotal, "caStashApprovedTotal count"),
         ADD_STAT(caStashApprovedInvalid, "caStashApprovedInvalid count"),
@@ -663,12 +754,38 @@ class CAHAStashStats {
       statistics::Scalar haStashProbeNoSafeSlot;
       statistics::Scalar haStashProbeSumInvalidWays;
       statistics::Scalar haStashProbeSumCleanReplicaNoSharerWays;
+      statistics::Scalar haDynamicProbes;
+      statistics::Scalar haDynamicCandidates;
+      statistics::Scalar haDynamicOffers;
+      statistics::Scalar haDynamicSystemOffers;
+      statistics::Scalar haDynamicSuppressed;
+      statistics::Scalar haDynamicWindows;
+      statistics::Scalar haDynamicSystemWindows;
+      statistics::Scalar haDynamicLocalWindows;
+      statistics::Scalar haDynamicEnables;
+      statistics::Scalar haDynamicDisables;
+      statistics::Scalar haDynamicDdrSamples;
+      statistics::Scalar haDynamicDdrTicks;
+      statistics::Scalar haDynamicDctSamples;
+      statistics::Scalar haDynamicDctTicks;
+      statistics::Scalar haDynamicResponses;
+      statistics::Scalar haDynamicAcceptedResponses;
+      statistics::Scalar haDynamicRejectedResponses;
+      statistics::Scalar haDynamicResponseTicks;
+      statistics::Scalar haDynamicUsefulHints;
+      statistics::Scalar haDynamicLowReuseHints;
+      statistics::Scalar haDynamicUnknownHints;
       statistics::Scalar haStashEligible, haStashSkippedNoStash, haStashSkippedCooldown;
       statistics::Scalar haStashSentTotal, haStashSentLocal, haStashSentCrossDie;
       statistics::Scalar haStashSentFromWB, haStashSentFromWE;
       statistics::Scalar haStashApprovedTotal, haStashApprovedLocal, haStashApprovedCrossDie;
-      statistics::Scalar haStashRejectedTotal, haStashFallbackDramWrite;
-      statistics::Scalar haStashFallbackCleanDrop, haStashSavedDramWrites;
+      statistics::Scalar haStashApprovedFromWB, haStashApprovedFromWE;
+      statistics::Scalar haStashApprovedLocalDirty, haStashApprovedLocalClean;
+      statistics::Scalar haStashApprovedCrossDieDirty, haStashApprovedCrossDieClean;
+      statistics::Scalar haStashRejectedTotal, haStashRejectedLocal, haStashRejectedCrossDie;
+      statistics::Scalar haStashRejectedFromWB, haStashRejectedFromWE;
+      statistics::Scalar haStashFallbackDramWrite, haStashFallbackCleanDrop;
+      statistics::Scalar haStashSavedDramWrites, haStashDataLines, haStashDataLinesCrossDie;
       statistics::Scalar caStashRecvTotal, caStashApprovedTotal;
       statistics::Scalar caStashApprovedInvalid, caStashApprovedColdClean;
       statistics::Scalar caStashApprovedColdDirty, caStashApprovedL4SelfRepl;

@@ -71,9 +71,27 @@ void recordCahaDramRead(TBE tbe) {
   if (is_HN && caha_chiplet_id >= 0 && isCahaDemandRead(tbe)) {
     int req_die := cahaStats.chipletForMachine(tbe.requestor);
     if (req_die >= 0) {
+      // Only the local requester can benefit from the extra remote copy.
+      // With early DMT deallocation, CompAck may precede the data.
+      if (ha_stash_policy == 3 && req_die == caha_chiplet_id &&
+          !(tbe.use_DMT && enable_DMT_early_dealloc)) {
+        tbe.feedbackStart := curTick();
+        tbe.sampleDemand := true;
+        tbe.sampleDct := false;
+      }
       cahaStats.recordHaDramRead(tbe.addr, req_die, caha_chiplet_id,
                                 curTick(), clockPeriod());
     }
+  }
+}
+
+void startDctSample(TBE tbe, MachineID supplier) {
+  if (is_HN && ha_stash_policy == 3 && isCahaDemandRead(tbe) &&
+      cahaStats.chipletForMachine(tbe.requestor) == caha_chiplet_id &&
+      cahaStats.chipletForMachine(supplier) == 1 - caha_chiplet_id) {
+    tbe.feedbackStart := curTick();
+    tbe.sampleDemand := true;
+    tbe.sampleDct := true;
   }
 }
 
@@ -1558,15 +1576,12 @@ void selectHaStash(TBE tbe) {
     cahaStats.incHaStashSkippedNoStash();
   } else {
     int src_die := cahaStats.chipletForMachine(tbe.requestor);
-    if (src_die >= 0 && (ha_stash_policy == 2 || src_die != caha_chiplet_id)) {
-      int target_die := caha_chiplet_id;
-      if (ha_stash_policy == 2) {
-        target_die := 1 - src_die;
-      }
+    if (src_die >= 0 && (ha_stash_policy >= 2 || src_die != caha_chiplet_id)) {
+      int target_die := 1 - src_die;
       MachineID target := cahaStats.lookupCaMachineId(target_die, caha_slice_id);
       bool cross_die := target_die != caha_chiplet_id;
-      // Telum insertion pairs with static HA policies, without feedback throttling.
       if (target.isValid() &&
+          (ha_stash_policy != 3 || !cross_die || cahaStats.selectCrossDieStash()) &&
           (ca_stash_policy == 4 || cahaStats.haCheckCooldownAndCount(cross_die))) {
         tbe.stash_target := target;
         tbe.stash_is_cross := cross_die;

@@ -208,6 +208,7 @@ structure(CHIResponseMsg, desc="", interface="Message") {
   Addr dbid,            desc="Data Buffer ID", default="0";
   bool usesSlotId,      desc="True if txnId carries a far-AR local slot_id (route via slot index)", default="false";
   bool reuse_bit,       desc="Delegato reuse feedback from owner", default="false";
+  int stashReuse,       desc="CA reuse hint on stash response (0 unknown, 1 low, 2 high)", default="0";
   bool dataPull,        desc="Target CA accepts SnpStashUnique data", default="false";
   //NOTE: not in CHI and for debuging only
 

@@ -269,6 +269,9 @@ action(Initiate_Request, desc="") {
        tbe.reqType == CHIRequestType:CleanUnique)) {
     cahaStats.recordCaLocalAccess(is_invalid(cache_entry));
     if (is_valid(cache_entry) && cache_entry.is_stashed) {
+      if (ha_stash_policy == 3 && !cache_entry.stash_hit) {
+        cahaStats.observeReuse(true);
+      }
       cahaStats.recordCaStashLocalHit();
       cache_entry.is_stashed := false;
       cache_entry.stash_hit := true;
@@ -351,6 +354,9 @@ action(Initiate_Snoop, desc="") {
        tbe.reqType == CHIRequestType:SnpShared ||
        tbe.reqType == CHIRequestType:SnpUnique ||
        tbe.reqType == CHIRequestType:SnpOnce)) {
+    if (ha_stash_policy == 3 && !cache_entry.stash_hit) {
+      cahaStats.observeReuse(true);
+    }
     cahaStats.recordCaStashDctHit();
     cache_entry.stash_hit := true;
     DPRINTF(RubySlicc, "Stash DCT hit addr=%#x type=%s\n", address, tbe.reqType);
@@ -446,6 +452,9 @@ action(Initiate_Replacement, desc="") {
   if (is_CA && is_valid(cache_entry)) {
     if (cache_entry.is_stashed) {
       tbe.no_stash := true;
+      if (ha_stash_policy == 3 && !cache_entry.stash_hit) {
+        cahaStats.observeReuse(false);
+      }
       cahaStats.recordCaStashEvicted(cache_entry.stash_hit);
     } else if (ha_stash_policy > 0 && !tbe.no_stash) {
       cahaStats.recordCaLocalCapEvict();
@@ -2704,6 +2713,9 @@ action(Send_SnpStashUnique, desc="Offer the victim to the selected CA") {
   tbe.expected_snp_resp.clear(1);
   tbe.expected_snp_resp.addExpectedRespType(CHIResponseType:SnpResp_I);
   tbe.expected_snp_resp.setExpectedCount(1);
+  if (ha_stash_policy == 3 && tbe.stash_is_cross) {
+    tbe.feedbackStart := curTick();
+  }
   cahaStats.recordHaStashSent(tbe.stash_is_cross, tbe.dataDirty);
   DPRINTF(RubySlicc, "Stash dispatch addr=%#x source=%s dirty=%d target=%s\n",
           address, tbe.reqType, tbe.dataDirty, tbe.stash_target);
@@ -2731,6 +2743,9 @@ action(Accept_SnpStashUnique, desc="Return DataPull for the admitted stash") {
     out_msg.responder := machineID;
     out_msg.Destination.add(tbe.requestor);
     out_msg.dataPull := true;
+    if (ha_stash_policy == 3) {
+      out_msg.stashReuse := cahaStats.reuseHint();
+    }
   }
   incomingTransactionStart(address, curTransitionEvent(), State:I, false);
 }
@@ -2743,6 +2758,9 @@ action(Decline_SnpStashUnique, desc="Reject without touching the resident transa
       out_msg.responder := machineID;
       out_msg.Destination.add(in_msg.requestor);
       out_msg.dataPull := false;
+      if (ha_stash_policy == 3) {
+        out_msg.stashReuse := cahaStats.reuseHint();
+      }
     }
   }
 }
@@ -2853,6 +2871,7 @@ action(Send_SnpUniqueFwd, desc="") {
   tbe.expected_snp_resp.addExpectedRespType(CHIResponseType:SnpResp_I_Fwded_UD_PD);
   tbe.expected_snp_resp.addExpectedCount(1);
 
+  startDctSample(tbe, tbe.dir_sharers.smallestElement());
   enqueue(snpOutPort, CHIRequestMsg, snoop_latency) {
     prepareRequest(tbe, CHIRequestType:SnpUniqueFwd, out_msg);
     out_msg.Destination.addNetDest(tbe.dir_sharers);
@@ -2923,6 +2942,7 @@ action(Send_SnpSharedFwd_ToOwner, desc="") {
   }
   tbe.expected_snp_resp.addExpectedCount(1);
 
+  startDctSample(tbe, tbe.dir_owner);
   enqueue(snpOutPort, CHIRequestMsg, snoop_latency) {
     if (allowFwdSD) {
       prepareRequest(tbe, CHIRequestType:SnpSharedFwd, out_msg);
@@ -2955,6 +2975,7 @@ action(Send_SnpSharedFwd_ToSharer, desc="") {
   }
   tbe.expected_snp_resp.addExpectedCount(1);
 
+  startDctSample(tbe, tbe.dir_sharers.smallestElement());
   enqueue(snpOutPort, CHIRequestMsg, snoop_latency) {
     prepareRequest(tbe, CHIRequestType:SnpSharedFwd, out_msg);
     // TODO should be random or the closest one to the fwd dest
@@ -3019,6 +3040,11 @@ action(Send_SnpOnceFwd, desc="") {
   }
   tbe.expected_snp_resp.addExpectedCount(1);
 
+  if (tbe.dir_ownerExists) {
+    startDctSample(tbe, tbe.dir_owner);
+  } else {
+    startDctSample(tbe, tbe.dir_sharers.smallestElement());
+  }
   enqueue(snpOutPort, CHIRequestMsg, snoop_latency) {
     prepareRequest(tbe, CHIRequestType:SnpOnceFwd, out_msg);
     if (tbe.dir_ownerExists) {
@@ -3659,6 +3685,11 @@ action(UpdateDataState_FromSnpDataResp, desc="") {
 
 action(UpdateDirState_FromReqResp, desc="") {
   peek(rspInPort, CHIResponseMsg) {
+    if (tbe.sampleDemand && in_msg.type == CHIResponseType:CompAck &&
+        tbe.requestor == in_msg.responder) {
+      cahaStats.observeDemand(tbe.sampleDct, curTick() - tbe.feedbackStart);
+      tbe.sampleDemand := false;
+    }
     if ((in_msg.type == CHIResponseType:CompAck) && tbe.updateDirOnCompAck) {
       assert(tbe.requestor == in_msg.responder);
 
@@ -3692,7 +3723,7 @@ action(UpdateDirState_FromSnpResp, desc="") {
       assert(in_msg.type == CHIResponseType:SnpResp_I);
       assert(in_msg.responder == tbe.stash_target);
       tbe.stash_active := false;
-      cahaStats.recordHaStashRejected(tbe.stash_is_cross);
+      cahaStats.recordHaStashRejected(tbe.stash_is_cross, tbe.dataDirty);
       cahaStats.recordHaStashFallback(tbe.dataDirty);
       if (tbe.dataDirty) {
         queueHaDramWriteback(tbe);
@@ -3825,6 +3856,10 @@ action(Receive_ReqResp_CopyDBID, desc="Copy the rsp DBID into the TBE") {
 action(Receive_SnpResp, desc="") {
   assert(tbe.expected_snp_resp.hasExpected());
   peek(rspInPort, CHIResponseMsg) {
+    if (ha_stash_policy == 3 && tbe.stash_active && tbe.stash_is_cross) {
+      cahaStats.observeAdmission(in_msg.dataPull, curTick() - tbe.feedbackStart,
+                                 in_msg.stashReuse);
+    }
     // Decrement pending
     if (tbe.expected_snp_resp.receiveResp(in_msg.type) == false) {
       error("Received unexpected message");
