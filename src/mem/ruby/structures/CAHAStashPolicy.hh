@@ -7,29 +7,6 @@
 namespace gem5::ruby
 {
 
-// A CA reports a two-bit summary of completed outcomes on the next
-// SnpResp. Count a first hit once, or a replacement without any hit.
-class StashReuse
-{
-  public:
-    enum Hint { Unknown, Low, High };
-
-    void observe(bool hit)
-    {
-        hits += hit;
-        if (++resolved == 64) {
-            hint = hits >= 16 ? High : Low;
-            hits = resolved = 0;
-        }
-    }
-
-    Hint hint = Unknown;
-
-  private:
-    unsigned hits = 0;
-    unsigned resolved = 0;
-};
-
 // One instance per HA slice: there is just one opposite die. Local-Stash
 // stays enabled. Only a source on the HA die consults this extra gate.
 class StashPolicy
@@ -47,48 +24,49 @@ class StashPolicy
         }
     };
 
-    Mean ddr, dct, admission;
-    unsigned candidates = 0;
-    unsigned responses = 0;
-    unsigned accepted = 0;
-    unsigned useful = 0;
+    Mean ddr, dct;
+    unsigned evictions = 0;
+    unsigned localSource = 0;
+    unsigned probeIndex = 0;
     bool previousVote = false;
 
   public:
     bool enabled = false;
+    bool pressurePass = false;
+    bool latencyPass = false;
 
     void demand(bool forwarded, uint64_t ticks)
     {
         (forwarded ? dct : ddr).add(ticks);
     }
 
-    void response(bool pull, uint64_t ticks, int hint)
+    // A local source needs a cross-die offer. A remote source always
+    // retains the Local-Stash path, but contributes to the same window.
+    bool select(bool crossDie)
     {
-        admission.add(ticks);
-        ++responses;
-        accepted += pull;
-        useful += hint == StashReuse::High;
-    }
-
-    // Decisions use completed, direction-matched samples only. Keep
-    // probing in Local mode so the gate can recover after a phase change.
-    bool select()
-    {
-        const bool offer = enabled || candidates % 16 == 0;
-        if (++candidates == 256) {
-            const bool vote = ddr.samples >= 4 && dct.samples >= 4 &&
-                responses >= 4 && 4 * accepted >= 3 * responses &&
-                2 * useful >= responses &&
-                dct.ticks + admission.ticks / 8 < ddr.ticks;
+        bool offer = true;
+        if (crossDie) {
+            ++localSource;
+            if (!enabled) {
+                offer = probeIndex == 0;
+                probeIndex = (probeIndex + 1) % 16;
+            }
+        }
+        if (++evictions == 256) {
+            const unsigned remoteSource = evictions - localSource;
+            pressurePass = localSource > 4 * remoteSource;
+            latencyPass = ddr.samples >= 4 && dct.samples >= 4 &&
+                          dct.ticks < ddr.ticks;
+            const bool vote = pressurePass && latencyPass;
             if (vote == previousVote)
                 enabled = vote;
             previousVote = vote;
-            responses = accepted = useful = candidates = 0;
+            evictions = localSource = 0;
         }
         return offer;
     }
 
-    bool atBoundary() const { return candidates == 0; }
+    bool atBoundary() const { return evictions == 0; }
 };
 
 } // namespace gem5::ruby

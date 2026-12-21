@@ -1581,7 +1581,7 @@ void selectHaStash(TBE tbe) {
       MachineID target := cahaStats.lookupCaMachineId(target_die, caha_slice_id);
       bool cross_die := target_die != caha_chiplet_id;
       if (target.isValid() &&
-          (ha_stash_policy != 3 || !cross_die || cahaStats.selectCrossDieStash()) &&
+          (ha_stash_policy != 3 || cahaStats.selectDynamicStash(cross_die)) &&
           (ca_stash_policy == 4 || cahaStats.haCheckCooldownAndCount(cross_die))) {
         tbe.stash_target := target;
         tbe.stash_is_cross := cross_die;

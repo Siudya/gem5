@@ -325,11 +325,10 @@ structure(DelegatoPredictorTable, external = "yes") {
 structure(CAHAStashStats, external = "yes") {
     MachineID lookupCaMachineId(int, int);
     bool haCheckCooldownAndCount(bool);
-    bool selectCrossDieStash();
+    bool selectDynamicStash(bool);
     void observeDemand(bool, Tick);
-    void observeAdmission(bool, Tick, int);
-    void observeReuse(bool);
-    int reuseHint();
+    void observeAdmission(bool, Tick);
+    void incCaStashReused();
     void incHaStashEligible();
     void incHaStashSkippedNoStash();
     void recordHaStashSent(bool, bool);

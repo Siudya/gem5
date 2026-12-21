@@ -269,8 +269,8 @@ action(Initiate_Request, desc="") {
        tbe.reqType == CHIRequestType:CleanUnique)) {
     cahaStats.recordCaLocalAccess(is_invalid(cache_entry));
     if (is_valid(cache_entry) && cache_entry.is_stashed) {
-      if (ha_stash_policy == 3 && !cache_entry.stash_hit) {
-        cahaStats.observeReuse(true);
+      if (!cache_entry.stash_hit) {
+        cahaStats.incCaStashReused();
       }
       cahaStats.recordCaStashLocalHit();
       cache_entry.is_stashed := false;
@@ -354,8 +354,8 @@ action(Initiate_Snoop, desc="") {
        tbe.reqType == CHIRequestType:SnpShared ||
        tbe.reqType == CHIRequestType:SnpUnique ||
        tbe.reqType == CHIRequestType:SnpOnce)) {
-    if (ha_stash_policy == 3 && !cache_entry.stash_hit) {
-      cahaStats.observeReuse(true);
+    if (!cache_entry.stash_hit) {
+      cahaStats.incCaStashReused();
     }
     cahaStats.recordCaStashDctHit();
     cache_entry.stash_hit := true;
@@ -452,9 +452,6 @@ action(Initiate_Replacement, desc="") {
   if (is_CA && is_valid(cache_entry)) {
     if (cache_entry.is_stashed) {
       tbe.no_stash := true;
-      if (ha_stash_policy == 3 && !cache_entry.stash_hit) {
-        cahaStats.observeReuse(false);
-      }
       cahaStats.recordCaStashEvicted(cache_entry.stash_hit);
     } else if (ha_stash_policy > 0 && !tbe.no_stash) {
       cahaStats.recordCaLocalCapEvict();
@@ -2743,9 +2740,6 @@ action(Accept_SnpStashUnique, desc="Return DataPull for the admitted stash") {
     out_msg.responder := machineID;
     out_msg.Destination.add(tbe.requestor);
     out_msg.dataPull := true;
-    if (ha_stash_policy == 3) {
-      out_msg.stashReuse := cahaStats.reuseHint();
-    }
   }
   incomingTransactionStart(address, curTransitionEvent(), State:I, false);
 }
@@ -2758,9 +2752,6 @@ action(Decline_SnpStashUnique, desc="Reject without touching the resident transa
       out_msg.responder := machineID;
       out_msg.Destination.add(in_msg.requestor);
       out_msg.dataPull := false;
-      if (ha_stash_policy == 3) {
-        out_msg.stashReuse := cahaStats.reuseHint();
-      }
     }
   }
 }
@@ -3857,8 +3848,7 @@ action(Receive_SnpResp, desc="") {
   assert(tbe.expected_snp_resp.hasExpected());
   peek(rspInPort, CHIResponseMsg) {
     if (ha_stash_policy == 3 && tbe.stash_active && tbe.stash_is_cross) {
-      cahaStats.observeAdmission(in_msg.dataPull, curTick() - tbe.feedbackStart,
-                                 in_msg.stashReuse);
+      cahaStats.observeAdmission(in_msg.dataPull, curTick() - tbe.feedbackStart);
     }
     // Decrement pending
     if (tbe.expected_snp_resp.receiveResp(in_msg.type) == false) {

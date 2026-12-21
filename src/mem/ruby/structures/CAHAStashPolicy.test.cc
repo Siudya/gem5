@@ -5,33 +5,21 @@
 namespace gem5::ruby
 {
 
-TEST(StashReuseTest, CountsOnlyResolvedOutcomes)
-{
-    StashReuse feedback;
-    for (int i = 0; i < 63; ++i)
-        feedback.observe(i < 15);
-    EXPECT_EQ(feedback.hint, StashReuse::Unknown);
-    feedback.observe(true);
-    EXPECT_EQ(feedback.hint, StashReuse::High);
-    for (int i = 0; i < 64; ++i)
-        feedback.observe(i < 15);
-    EXPECT_EQ(feedback.hint, StashReuse::Low);
-}
-
 static unsigned
-window(StashPolicy &policy, unsigned ddr = 200, unsigned dct = 100,
-       unsigned rtt = 80, bool pull = true, int hint = StashReuse::High)
+window(StashPolicy &policy, unsigned local = 256, unsigned ddr = 200,
+       unsigned dct = 100)
 {
     unsigned offers = 0;
     for (unsigned i = 0; i < 256; ++i) {
         policy.demand(false, ddr);
         policy.demand(true, dct);
-        if (policy.select()) {
-            ++offers;
-            policy.response(pull, rtt, hint);
+        if (i < local) {
+            offers += policy.select(true);
+        } else {
+            EXPECT_TRUE(policy.select(false));
         }
+        EXPECT_EQ(policy.atBoundary(), i == 255);
     }
-    EXPECT_TRUE(policy.atBoundary());
     return offers;
 }
 
@@ -42,29 +30,57 @@ TEST(StashPolicyTest, ProbeSwitchAndRecover)
     EXPECT_FALSE(policy.enabled);
     EXPECT_EQ(window(policy), 16);
     EXPECT_TRUE(policy.enabled);
-    EXPECT_EQ(window(policy, 80), 256);
+    EXPECT_EQ(window(policy, 256, 80), 256);
     EXPECT_TRUE(policy.enabled);
-    EXPECT_EQ(window(policy, 80), 256);
+    EXPECT_EQ(window(policy, 256, 80), 256);
     EXPECT_FALSE(policy.enabled);
     EXPECT_EQ(window(policy), 16);
     EXPECT_EQ(window(policy), 16);
     EXPECT_TRUE(policy.enabled);
 }
 
-TEST(StashPolicyTest, RequiresBothPathsReusesAndAcceptances)
+TEST(StashPolicyTest, PressureUsesBothSourcesAndOneWindow)
 {
-    StashPolicy noDct, lowReuse, refused, congested;
-    for (int i = 0; i < 1024; ++i) {
-        noDct.demand(false, 200);
-        if (noDct.select())
-            noDct.response(true, 40, StashReuse::High);
-    }
-    EXPECT_FALSE(noDct.enabled);
+    StashPolicy policy;
+    window(policy, 204); // 204 <= 4 * 52
+    EXPECT_TRUE(policy.latencyPass);
+    EXPECT_FALSE(policy.pressurePass);
+    window(policy, 205); // 205 > 4 * 51
+    EXPECT_TRUE(policy.pressurePass);
+    EXPECT_FALSE(policy.enabled);
+    window(policy, 205);
+    EXPECT_TRUE(policy.enabled);
+    EXPECT_EQ(window(policy, 128), 128);
+    EXPECT_TRUE(policy.enabled);
+    EXPECT_EQ(window(policy, 0), 0);
+    EXPECT_FALSE(policy.enabled);
+    EXPECT_EQ(window(policy), 16);
+}
+
+TEST(StashPolicyTest, RequiresSamplesAndStrictLatencyAdvantage)
+{
+    StashPolicy policy;
     for (int i = 0; i < 3; ++i) {
-        EXPECT_EQ(window(lowReuse, 200, 100, 40, true, StashReuse::Low), 16);
-        EXPECT_EQ(window(refused, 200, 100, 40, false), 16);
-        EXPECT_EQ(window(congested, 200, 180, 160), 16);
+        policy.demand(false, 100);
+        policy.demand(true, 99);
     }
+    for (int i = 0; i < 512; ++i)
+        policy.select(true);
+    EXPECT_FALSE(policy.latencyPass);
+    EXPECT_FALSE(policy.enabled);
+    policy.demand(true, 99);
+    for (int i = 0; i < 256; ++i)
+        policy.select(true);
+    EXPECT_FALSE(policy.latencyPass);
+    policy.demand(false, 100);
+    for (int i = 0; i < 512; ++i)
+        policy.select(true);
+    EXPECT_TRUE(policy.enabled);
+    StashPolicy equal;
+    window(equal, 256, 100, 100);
+    window(equal, 256, 100, 100);
+    EXPECT_FALSE(equal.latencyPass);
+    EXPECT_FALSE(equal.enabled);
 }
 
 } // namespace gem5::ruby

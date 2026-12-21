@@ -153,20 +153,25 @@ class CAHAStashStats {
     void incHaWriteEvictOrEvictData() { ++stats.haWriteEvictOrEvictData; }
     void incHaWriteEvictOrEvictDrop() { ++stats.haWriteEvictOrEvictDrop; }
 
-    bool selectCrossDieStash() {
+    bool selectDynamicStash(bool crossDie) {
         const bool wasEnabled = policy.enabled;
-        bool offer = policy.select();
-        ++stats.haDynamicCandidates;
-        if (offer) {
-            ++stats.haDynamicOffers;
-            if (wasEnabled)
-                ++stats.haDynamicSystemOffers;
-        }
-        if (!wasEnabled) {
-            ++(offer ? stats.haDynamicProbes : stats.haDynamicSuppressed);
+        const bool offer = policy.select(crossDie);
+        if (crossDie) {
+            ++stats.haDynamicCandidates;
+            if (offer) {
+                ++stats.haDynamicOffers;
+                ++(wasEnabled ? stats.haDynamicSystemOffers : stats.haDynamicProbes);
+            } else {
+                ++stats.haDynamicSuppressed;
+            }
+        } else {
+            ++stats.haDynamicRemoteSourceCandidates;
         }
         if (policy.atBoundary()) {
             ++stats.haDynamicWindows;
+            if (policy.pressurePass) ++stats.haDynamicPressurePass;
+            if (policy.latencyPass) ++stats.haDynamicLatencyPass;
+            if (policy.pressurePass && policy.latencyPass) ++stats.haDynamicSystemVotes;
             ++(policy.enabled ? stats.haDynamicSystemWindows :
                                 stats.haDynamicLocalWindows);
         }
@@ -182,19 +187,14 @@ class CAHAStashStats {
         (dct ? stats.haDynamicDctTicks : stats.haDynamicDdrTicks) += ticks;
     }
 
-    void observeAdmission(bool pull, Tick ticks, int hint) {
-        policy.response(pull, ticks, hint);
+    void observeAdmission(bool pull, Tick ticks) {
         ++stats.haDynamicResponses;
         stats.haDynamicResponseTicks += ticks;
         if (pull) ++stats.haDynamicAcceptedResponses;
         else ++stats.haDynamicRejectedResponses;
-        if (hint == StashReuse::High) ++stats.haDynamicUsefulHints;
-        else if (hint == StashReuse::Low) ++stats.haDynamicLowReuseHints;
-        else ++stats.haDynamicUnknownHints;
     }
 
-    void observeReuse(bool hit) { reuse.observe(hit); }
-    int reuseHint() const { return reuse.hint; }
+    void incCaStashReused() { ++stats.caStashReused; }
 
     void incHaStashEligible() { ++stats.haStashEligible; }
     void incHaStashSkippedNoStash() { ++stats.haStashSkippedNoStash; }
@@ -541,7 +541,6 @@ class CAHAStashStats {
     };
     std::function<CaSet(Addr, Tick, Tick, bool)> scanCaSet;
     StashPolicy policy;
-    StashReuse reuse;
     int haCrossDieExp = 0;
     int haCrossDieSkip = 0;
     const bool caElastic;
@@ -628,11 +627,11 @@ class CAHAStashStats {
         ADD_STAT(haStashProbeSumInvalidWays, "haStashProbeSumInvalidWays count"),
         ADD_STAT(haStashProbeSumCleanReplicaNoSharerWays, "haStashProbeSumCleanReplicaNoSharerWays count"),
         ADD_STAT(haDynamicProbes, "Extra cross-die offers sampled in Local mode"),
-        ADD_STAT(haDynamicCandidates, "Dynamic cross-die candidates considered"),
-        ADD_STAT(haDynamicOffers, "Dynamic cross-die offers sent, including probes"),
-        ADD_STAT(haDynamicSystemOffers, "Dynamic cross-die offers sent while System mode is enabled"),
+        ADD_STAT(haDynamicCandidates, "Eligible local-source evictions for cross-die Stash (A)"),
+        ADD_STAT(haDynamicOffers, "Cross-die offers selected, including probes"),
+        ADD_STAT(haDynamicSystemOffers, "Cross-die offers selected in System mode"),
         ADD_STAT(haDynamicSuppressed, "Cross-die offers suppressed in Local mode"),
-        ADD_STAT(haDynamicWindows, "Completed cross-die decision windows"),
+        ADD_STAT(haDynamicWindows, "Completed windows of 256 eligible evictions from both dies"),
         ADD_STAT(haDynamicSystemWindows, "Completed windows selecting System-Stash"),
         ADD_STAT(haDynamicLocalWindows, "Completed windows selecting Local-Stash"),
         ADD_STAT(haDynamicEnables, "Window transitions from Local to System"),
@@ -645,9 +644,10 @@ class CAHAStashStats {
         ADD_STAT(haDynamicAcceptedResponses, "Cross-die Stash responses accepting data"),
         ADD_STAT(haDynamicRejectedResponses, "Cross-die Stash responses rejecting data"),
         ADD_STAT(haDynamicResponseTicks, "Total cross-die Stash snoop-to-response ticks"),
-        ADD_STAT(haDynamicUsefulHints, "Cross-die responses reporting high target CA reuse"),
-        ADD_STAT(haDynamicLowReuseHints, "Cross-die responses reporting low target CA reuse"),
-        ADD_STAT(haDynamicUnknownHints, "Cross-die responses without a resolved reuse hint"),
+        ADD_STAT(haDynamicRemoteSourceCandidates, "Eligible remote-source evictions for Local-Stash (B)"),
+        ADD_STAT(haDynamicPressurePass, "Windows with local-source A > 4 * remote-source B"),
+        ADD_STAT(haDynamicLatencyPass, "Windows with sufficient samples and DCT faster than DDR"),
+        ADD_STAT(haDynamicSystemVotes, "Windows passing both tests before hysteresis"),
         ADD_STAT(haStashEligible, "haStashEligible count"),
         ADD_STAT(haStashSkippedNoStash, "haStashSkippedNoStash count"),
         ADD_STAT(haStashSkippedCooldown, "haStashSkippedCooldown count"),
@@ -688,6 +688,7 @@ class CAHAStashStats {
         ADD_STAT(caStashRejectedNoColdOrQuota, "caStashRejectedNoColdOrQuota count"),
         ADD_STAT(caStashDctHits, "caStashDctHits count"),
         ADD_STAT(caStashLocalHits, "caStashLocalHits count"),
+        ADD_STAT(caStashReused, "Stashed lines first reused by a local access or data snoop"),
         ADD_STAT(caStashEvictedUsed, "caStashEvictedUsed count"),
         ADD_STAT(caStashEvictedUnused, "caStashEvictedUnused count"),
         ADD_STAT(caStashQuotaUpdates, "caStashQuotaUpdates count"),
@@ -772,9 +773,8 @@ class CAHAStashStats {
       statistics::Scalar haDynamicAcceptedResponses;
       statistics::Scalar haDynamicRejectedResponses;
       statistics::Scalar haDynamicResponseTicks;
-      statistics::Scalar haDynamicUsefulHints;
-      statistics::Scalar haDynamicLowReuseHints;
-      statistics::Scalar haDynamicUnknownHints;
+      statistics::Scalar haDynamicRemoteSourceCandidates;
+      statistics::Scalar haDynamicPressurePass, haDynamicLatencyPass, haDynamicSystemVotes;
       statistics::Scalar haStashEligible, haStashSkippedNoStash, haStashSkippedCooldown;
       statistics::Scalar haStashSentTotal, haStashSentLocal, haStashSentCrossDie;
       statistics::Scalar haStashSentFromWB, haStashSentFromWE;
@@ -792,7 +792,7 @@ class CAHAStashStats {
       statistics::Scalar caStashApprovedNaiveRepl, caStashRejectedTotal;
       statistics::Scalar caStashRejectedPresentOrTBE, caStashRejectedSnpTBEReserve;
       statistics::Scalar caStashRejectedNoColdOrQuota, caStashDctHits, caStashLocalHits;
-      statistics::Scalar caStashEvictedUsed, caStashEvictedUnused;
+      statistics::Scalar caStashReused, caStashEvictedUsed, caStashEvictedUnused;
       statistics::Scalar caStashQuotaUpdates, caStashQuotaSum;
       statistics::Vector haReuseCycleBuckets;
     } stats;
