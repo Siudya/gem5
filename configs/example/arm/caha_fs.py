@@ -47,6 +47,7 @@ import _m5.core
 from m5.objects import *
 from m5.options import *
 from m5.util import addToPath
+from m5.util.convert import toMemorySize
 
 m5.util.addToPath("../..")
 
@@ -75,6 +76,11 @@ NUM_CPUS = 32
 NUM_CA_HA_SLICES = 32
 NUM_MEM_CHANNELS = 8
 NOC_CONFIG_NAME = "ca_ha_4x12.py"
+HA_STASH_POLICIES = {
+    "none": 0, "local": 1, "system": 2, "dynamic": 3,
+    "sdm-aa": 4, "sdm-ab": 5, "sdm-ba": 6, "hybrid": 7,
+    "latency-only": 8, "sdm-only": 9, "hybrid-v2": 10,
+}
 
 
 class CAHAO3CPU(O3_ARM_v7a.O3_ARM_v7a_3):
@@ -373,6 +379,7 @@ def create(args):
             cpu.l2.hnf_amo_policy = 0
             cpu.l2.cache_block_size_bits = block_size_bits
 
+    ha_policy = HA_STASH_POLICIES[args.ha_stash_policy]
     for ha in system.ruby.hnf:
         for cntrl in ha.getAllControllers():
             version = int(cntrl.version)
@@ -388,7 +395,10 @@ def create(args):
             cntrl.cache_block_size_bits = block_size_bits
             cntrl.hnf_chiplet_id = node_id_to_chiplet[version]
             cntrl.node_id_to_chiplet = node_id_to_chiplet
-            cntrl.ha_stash_policy = {"none": 0, "local": 1, "system": 2, "dynamic": 3}[args.ha_stash_policy]
+            cntrl.ha_stash_policy = ha_policy
+            if ha_policy >= 4:
+                cntrl.sdm_sets = args.sdm_sets
+                cntrl.sdm_window = args.sdm_window
             cntrl.ca_stash_policy = {"naive": 0, "invalid": 1, "cold": 2, "elastic": 3, "telum": 4}[args.ca_stash_policy]
             cntrl.ca_stash_cold_cycles = args.stash_cold_cycles
 
@@ -396,7 +406,11 @@ def create(args):
         for cntrl in ca.getAllControllers():
             cntrl.hnf_amo_policy = 0
             cntrl.cache_block_size_bits = block_size_bits
-            cntrl.ha_stash_policy = {"none": 0, "local": 1, "system": 2, "dynamic": 3}[args.ha_stash_policy]
+            cntrl.ha_stash_policy = ha_policy
+            if ha_policy >= 4:
+                cntrl.node_id_to_chiplet = node_id_to_chiplet
+                cntrl.sdm_sets = args.sdm_sets
+                cntrl.sdm_window = args.sdm_window
             cntrl.ca_stash_policy = {"naive": 0, "invalid": 1, "cold": 2, "elastic": 3, "telum": 4}[args.ca_stash_policy]
             cntrl.ca_stash_cold_cycles = args.stash_cold_cycles
             cntrl.cache.telum_stash = args.ca_stash_policy == "telum"
@@ -580,7 +594,11 @@ def main():
     parser.add_argument("--l1i_assoc", type=int, default=4)
     parser.add_argument("--l2_assoc", type=int, default=8)
     parser.add_argument("--l3_assoc", type=int, default=16)
-    parser.add_argument("--ha-stash-policy", choices=("none", "local", "system", "dynamic"), default="none")
+    parser.add_argument("--ha-stash-policy", choices=tuple(HA_STASH_POLICIES), default="none")
+    parser.add_argument("--sdm-sets", type=int, choices=(8, 16, 32, 64, 128), default=64,
+                        help="Leader sets per group per CA slice")
+    parser.add_argument("--sdm-window", type=int, default=1024,
+                        help="CA window ends at this many leader reads or System leader fills")
     parser.add_argument("--ca-stash-policy", choices=("naive", "invalid", "cold", "elastic", "telum"), default="elastic")
     parser.add_argument("--stash-cold-cycles", type=int, default=200000)
     parser.add_argument("--cacheline_size", type=int, default=64)
@@ -593,8 +611,15 @@ def main():
 
     Ruby.define_options(parser)
     args = parser.parse_args()
-    if args.ha_stash_policy == "dynamic" and args.ca_stash_policy != "telum":
-        parser.error("dynamic HA Stash requires --ca-stash-policy telum")
+    ha_policy = HA_STASH_POLICIES[args.ha_stash_policy]
+    if ha_policy >= 3 and args.ca_stash_policy != "telum":
+        parser.error(f"{args.ha_stash_policy} HA Stash requires --ca-stash-policy telum")
+    if ha_policy >= 4:
+        if (args.cacheline_size != 64 or args.l3_assoc != 16 or
+                toMemorySize(args.l3_size) != 1024 * 1024):
+            parser.error("SDM requires 1MiB per CA slice, 16 ways and 64B cache lines")
+        if not 1 <= args.sdm_window <= 65536:
+            parser.error("--sdm-window must be in [1, 65536]")
 
     if args.bare_metal:
         if args.kernel:

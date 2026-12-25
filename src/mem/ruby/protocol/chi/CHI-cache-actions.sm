@@ -279,6 +279,10 @@ action(Initiate_Request, desc="") {
   }
   DirEntry dir_entry := getDirEntry(address);
   copyCacheAndDir(cache_entry, dir_entry, tbe, initial);
+  if (isSdmTarget(address) && isCahaDemandRead(tbe)) {
+    cahaStats.sdmRead(address, ha_stash_policy, caha_slice_id, sdm_sets,
+                      sdm_window, !tbe.dataValid);
+  }
   if (is_HN && caha_chiplet_id >= 0 &&
       (tbe.reqType == CHIRequestType:WriteUniqueFull ||
        tbe.reqType == CHIRequestType:WriteUniqueZero ||
@@ -2710,7 +2714,7 @@ action(Send_SnpStashUnique, desc="Offer the victim to the selected CA") {
   tbe.expected_snp_resp.clear(1);
   tbe.expected_snp_resp.addExpectedRespType(CHIResponseType:SnpResp_I);
   tbe.expected_snp_resp.setExpectedCount(1);
-  if (ha_stash_policy == 3 && tbe.stash_is_cross) {
+  if (ha_stash_policy >= 3 && tbe.stash_is_cross) {
     tbe.feedbackStart := curTick();
   }
   cahaStats.recordHaStashSent(tbe.stash_is_cross, tbe.dataDirty);
@@ -2740,6 +2744,9 @@ action(Accept_SnpStashUnique, desc="Return DataPull for the admitted stash") {
     out_msg.responder := machineID;
     out_msg.Destination.add(tbe.requestor);
     out_msg.dataPull := true;
+    if (isSdmTarget(address)) {
+      out_msg.cBusy := cahaStats.sdmBusy();
+    }
   }
   incomingTransactionStart(address, curTransitionEvent(), State:I, false);
 }
@@ -2752,6 +2759,9 @@ action(Decline_SnpStashUnique, desc="Reject without touching the resident transa
       out_msg.responder := machineID;
       out_msg.Destination.add(in_msg.requestor);
       out_msg.dataPull := false;
+      if (isSdmTarget(address)) {
+        out_msg.cBusy := cahaStats.sdmBusy();
+      }
     }
   }
 }
@@ -3847,8 +3857,11 @@ action(Receive_ReqResp_CopyDBID, desc="Copy the rsp DBID into the TBE") {
 action(Receive_SnpResp, desc="") {
   assert(tbe.expected_snp_resp.hasExpected());
   peek(rspInPort, CHIResponseMsg) {
-    if (ha_stash_policy == 3 && tbe.stash_active && tbe.stash_is_cross) {
+    if (ha_stash_policy >= 3 && tbe.stash_active && tbe.stash_is_cross) {
       cahaStats.observeAdmission(in_msg.dataPull, curTick() - tbe.feedbackStart);
+      if (ha_stash_policy >= 4) {
+        cahaStats.observeSdmAdmission(in_msg.cBusy);
+      }
     }
     // Decrement pending
     if (tbe.expected_snp_resp.receiveResp(in_msg.type) == false) {
@@ -4371,6 +4384,14 @@ action(Send_Data, desc="") {
     out_msg.Destination.add(tbe.snd_destination);
   }
 
+  // Count one complete transfer to the original die, never a SnpRespData
+  // beat to the HA. A local hit may have cleared the Telum stash mark.
+  if (tbe.sdmDemandFwd && tbe.snd_destination == tbe.fwdRequestor &&
+      tbe.snd_pendBytes.count() == 0 && is_valid(cache_entry) &&
+      cache_entry.sdmPending) {
+    cahaStats.sdmDct(address, ha_stash_policy, caha_slice_id, sdm_sets);
+    cache_entry.sdmPending := false;
+  }
   // send next chunk (if any) next cycle
   scheduleSendData(tbe, 1);
 }
@@ -4715,6 +4736,9 @@ action(Finalize_UpdateCacheFromTBE, desc="") {
       if (is_AAN) {
         aanBAT.noteDrop(address);
       }
+      if (cache_entry.sdmPending) {
+        cahaStats.sdmUnused(address, ha_stash_policy, caha_slice_id, sdm_sets);
+      }
       cache.deallocate(address);
       unset_cache_entry();
     }
@@ -4748,6 +4772,9 @@ action(Deallocate_CacheBlock, desc="") {
   assert(is_valid(cache_entry));
   if (is_AAN) {
     aanBAT.noteDrop(address);
+  }
+  if (cache_entry.sdmPending) {
+    cahaStats.sdmUnused(address, ha_stash_policy, caha_slice_id, sdm_sets);
   }
   cache.deallocate(address);
   unset_cache_entry();
@@ -4788,6 +4815,10 @@ action(CheckCacheFill, desc="") {
     if (tbe.is_stash_fill) {
       cache_entry.is_stashed := true;
       cache_entry.stash_hit := false;
+      if (isSdmTarget(address)) {
+        cahaStats.sdmFill(address, ha_stash_policy, caha_slice_id, sdm_sets, sdm_window);
+        cache_entry.sdmPending := true;
+      }
       cache.setLRU(address);
     }
     tbe.actions.pushFront(Event:DataArrayWriteOnFill);

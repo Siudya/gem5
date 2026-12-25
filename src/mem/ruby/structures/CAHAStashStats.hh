@@ -34,11 +34,16 @@ class CAHAStashStats {
                    MachineID machine,
                    const IntVec &nodeIdToChiplet, MachineType cacheType,
                    const EntryT *, StateT cleanShared, StateT cleanUnique,
-                   StateT dirtyShared, StateT dirtyUnique, bool elastic)
+                   StateT dirtyShared, StateT dirtyUnique, bool elastic,
+                   int sdmSets = 0)
         : nodeIdToChiplet(nodeIdToChiplet), cacheType(cacheType),
           caElastic(elastic),
           stats(parent, *this)
     {
+        if (sdmSets && isCA)
+            caSdm.emplace(&stats, sdmSets);
+        else if (sdmSets)
+            haSdm.emplace(&stats);
         if (isCA && chipletId >= 0 && sliceId >= 0) {
             registeredProbeKey = makeKey(chipletId, sliceId);
             machineRegistry()[*registeredProbeKey] = machine;
@@ -179,6 +184,78 @@ class CAHAStashStats {
             ++(policy.enabled ? stats.haDynamicEnables : stats.haDynamicDisables);
         }
         return offer;
+    }
+
+    bool selectSdmStash(Addr addr, int mode, int slice, int sets) {
+        const auto group = Sdm::group(Sdm::rank(addr, slice), sets);
+        const bool wasEnabled = policy.enabled;
+        const bool offer = policy.selectSdm(mode, group);
+        if (group == Sdm::Follower) {
+            ++haSdm->haSdmFollowerCandidates;
+            if (offer)
+                ++haSdm->haSdmFollowerOffers;
+        } else {
+            ++(offer ? haSdm->haSdmLeaderOffers : haSdm->haSdmLeaderSuppressed);
+        }
+        if (policy.atBoundary()) {
+            ++haSdm->haSdmWindows;
+            ++haSdm->haSdmBusyAtVote[policy.previousSdmBusy];
+            if (policy.votedSystem())
+                ++haSdm->haSdmVotes;
+            if (mode > Sdm::BA && policy.enabled != wasEnabled)
+                ++(policy.enabled ? haSdm->haSdmEnables : haSdm->haSdmDisables);
+        }
+        return offer;
+    }
+
+    void observeSdmAdmission(int busy) {
+        policy.feedback(busy);
+        ++haSdm->haSdmResponseBusy[busy];
+    }
+
+    int sdmBusy() const { return caSdm->monitor.busy; }
+
+    void sdmRead(Addr addr, int mode, int slice, int sets, int window, bool miss) {
+        const auto rank = Sdm::rank(addr, slice);
+        const auto group = Sdm::group(rank, sets);
+        if (group == Sdm::Follower)
+            return;
+        auto &s = *caSdm;
+        ++s.sdmSetAccesses[rank];
+        ++(group == Sdm::Group0 ? s.sdmGroup0Accesses : s.sdmGroup1Accesses);
+        if (miss) {
+            ++s.sdmSetMisses[rank];
+            ++(group == Sdm::Group0 ? s.sdmGroup0Misses : s.sdmGroup1Misses);
+        }
+        s.monitor.read(Sdm::systemLeader(mode, group), miss);
+        s.publish(window);
+    }
+
+    void sdmFill(Addr addr, int mode, int slice, int sets, int window) {
+        const auto rank = Sdm::rank(addr, slice);
+        if (Sdm::systemLeader(mode, Sdm::group(rank, sets))) {
+            ++caSdm->sdmSystemStashFills;
+            ++caSdm->sdmSetFills[rank];
+            ++caSdm->monitor.fills;
+            caSdm->publish(window);
+        }
+    }
+
+    void sdmDct(Addr addr, int mode, int slice, int sets) {
+        const auto rank = Sdm::rank(addr, slice);
+        if (Sdm::systemLeader(mode, Sdm::group(rank, sets))) {
+            ++caSdm->sdmSystemStashDct;
+            ++caSdm->sdmSetDct[rank];
+            ++caSdm->monitor.useful;
+        }
+    }
+
+    void sdmUnused(Addr addr, int mode, int slice, int sets) {
+        const auto rank = Sdm::rank(addr, slice);
+        if (Sdm::systemLeader(mode, Sdm::group(rank, sets))) {
+            ++caSdm->sdmSystemStashUnused;
+            ++caSdm->sdmSetUnused[rank];
+        }
     }
 
     void observeDemand(bool dct, Tick ticks) {
@@ -796,6 +873,75 @@ class CAHAStashStats {
       statistics::Scalar caStashQuotaUpdates, caStashQuotaSum;
       statistics::Vector haReuseCycleBuckets;
     } stats;
+
+    // Merge only the active counters into cahaStats. Leader vectors are
+    // indexed by rank, so swapping the two policies preserves set identity.
+    struct CaSdmStats : public statistics::Group {
+        SdmMonitor monitor;
+        statistics::Scalar sdmGroup0Accesses, sdmGroup1Accesses;
+        statistics::Scalar sdmGroup0Misses, sdmGroup1Misses;
+        statistics::Scalar sdmSystemStashFills, sdmSystemStashDct;
+        statistics::Scalar sdmSystemStashUnused, sdmWindows;
+        statistics::Vector sdmBusyPublished;
+        statistics::Vector sdmSetAccesses, sdmSetMisses;
+        statistics::Vector sdmSetFills, sdmSetDct, sdmSetUnused;
+
+        CaSdmStats(statistics::Group *parent, int sets)
+          : statistics::Group(parent),
+            ADD_STAT(sdmGroup0Accesses, "Demand reads in leader group 0"),
+            ADD_STAT(sdmGroup1Accesses, "Demand reads in leader group 1"),
+            ADD_STAT(sdmGroup0Misses, "Demand misses in leader group 0"),
+            ADD_STAT(sdmGroup1Misses, "Demand misses in leader group 1"),
+            ADD_STAT(sdmSystemStashFills, "Extra fills in System leaders"),
+            ADD_STAT(sdmSystemStashDct, "First demand DCTs from System leaders"),
+            ADD_STAT(sdmSystemStashUnused, "System leader fills removed before DCT"),
+            ADD_STAT(sdmWindows, "Completed CA observation windows"),
+            ADD_STAT(sdmBusyPublished, "CA windows publishing each CBusy code"),
+            ADD_STAT(sdmSetAccesses, "Local demand reads per leader rank"),
+            ADD_STAT(sdmSetMisses, "Local demand misses per leader rank"),
+            ADD_STAT(sdmSetFills, "Extra fills per leader rank"),
+            ADD_STAT(sdmSetDct, "First demand DCTs per leader rank"),
+            ADD_STAT(sdmSetUnused, "Extra fills removed before DCT per leader rank")
+        {
+            sdmBusyPublished.init(8);
+            for (auto *v : {&sdmSetAccesses, &sdmSetMisses, &sdmSetFills,
+                            &sdmSetDct, &sdmSetUnused})
+                v->init(2 * sets);
+        }
+
+        void publish(int window) {
+            if (monitor.publish(window)) {
+                ++sdmWindows;
+                ++sdmBusyPublished[monitor.busy];
+            }
+        }
+    };
+    std::optional<CaSdmStats> caSdm;
+
+    struct HaSdmStats : public statistics::Group {
+        statistics::Scalar haSdmFollowerCandidates, haSdmFollowerOffers;
+        statistics::Scalar haSdmLeaderOffers, haSdmLeaderSuppressed;
+        statistics::Scalar haSdmWindows, haSdmVotes, haSdmEnables, haSdmDisables;
+        statistics::Vector haSdmResponseBusy, haSdmBusyAtVote;
+
+        HaSdmStats(statistics::Group *parent)
+          : statistics::Group(parent),
+            ADD_STAT(haSdmFollowerCandidates, "Cross-die follower candidates"),
+            ADD_STAT(haSdmFollowerOffers, "Cross-die follower offers"),
+            ADD_STAT(haSdmLeaderOffers, "System leader offers"),
+            ADD_STAT(haSdmLeaderSuppressed, "Local leader suppressions"),
+            ADD_STAT(haSdmWindows, "Windows of 256 cross-die candidates"),
+            ADD_STAT(haSdmVotes, "Windows voting System before hysteresis"),
+            ADD_STAT(haSdmEnables, "Follower switches to System"),
+            ADD_STAT(haSdmDisables, "Follower switches to Local"),
+            ADD_STAT(haSdmResponseBusy, "CBusy codes in cross-die responses"),
+            ADD_STAT(haSdmBusyAtVote, "Latest CBusy at vote, zero if unknown")
+        {
+            haSdmResponseBusy.init(8);
+            haSdmBusyAtVote.init(8);
+        }
+    };
+    std::optional<HaSdmStats> haSdm;
 };
 }} // namespace gem5::ruby
 #endif

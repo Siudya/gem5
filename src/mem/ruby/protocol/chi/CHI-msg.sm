@@ -209,6 +209,7 @@ structure(CHIResponseMsg, desc="", interface="Message") {
   bool usesSlotId,      desc="True if txnId carries a far-AR local slot_id (route via slot index)", default="false";
   bool reuse_bit,       desc="Delegato reuse feedback from owner", default="false";
   bool dataPull,        desc="Target CA accepts SnpStashUnique data", default="false";
+  int cBusy,            desc="Stash interference feedback (0 unknown, 1..7 increasing)", default="0";
   //NOTE: not in CHI and for debuging only
 
   bool amoTagged,       desc="Message is in an AMO's causal chain", default="false";

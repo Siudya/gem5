@@ -73,7 +73,7 @@ void recordCahaDramRead(TBE tbe) {
     if (req_die >= 0) {
       // Only the local requester can benefit from the extra remote copy.
       // With early DMT deallocation, CompAck may precede the data.
-      if (ha_stash_policy == 3 && req_die == caha_chiplet_id &&
+      if (ha_stash_policy >= 3 && req_die == caha_chiplet_id &&
           !(tbe.use_DMT && enable_DMT_early_dealloc)) {
         tbe.feedbackStart := curTick();
         tbe.sampleDemand := true;
@@ -86,7 +86,7 @@ void recordCahaDramRead(TBE tbe) {
 }
 
 void startDctSample(TBE tbe, MachineID supplier) {
-  if (is_HN && ha_stash_policy == 3 && isCahaDemandRead(tbe) &&
+  if (is_HN && ha_stash_policy >= 3 && isCahaDemandRead(tbe) &&
       cahaStats.chipletForMachine(tbe.requestor) == caha_chiplet_id &&
       cahaStats.chipletForMachine(supplier) == 1 - caha_chiplet_id) {
     tbe.feedbackStart := curTick();
@@ -952,6 +952,16 @@ TBE allocateSnoopTBE(Addr addr, CHIRequestMsg in_msg), return_by_pointer="yes" {
 
   tbe.snpNeedsData := in_msg.retToSrc;
 
+  if (is_CA && ha_stash_policy >= 4 && !in_msg.is_local_pf &&
+      !in_msg.is_remote_pf &&
+      (in_msg.type == CHIRequestType:SnpSharedFwd ||
+       in_msg.type == CHIRequestType:SnpUniqueFwd ||
+       in_msg.type == CHIRequestType:SnpNotSharedDirtyFwd ||
+       in_msg.type == CHIRequestType:SnpOnceFwd)) {
+    tbe.sdmDemandFwd := cahaStats.chipletForMachine(tbe.fwdRequestor) ==
+                        1 - caha_chiplet_id;
+  }
+
   // Delegato: extract atomic operation for SnpAMO
   if (in_msg.type == CHIRequestType:SnpAMO) {
     tbe.is_snp_amo := true;
@@ -1570,6 +1580,13 @@ void setDataToBeStates(TBE tbe) {
   tbe.dataToBeSharedClean := false;
 }
 
+// The receiving CA's remote-home sets are the only ones that can
+// receive the extra System-Stash traffic. PA[10] is the home die.
+bool isSdmTarget(Addr addr) {
+  return is_CA && ha_stash_policy >= 4 &&
+         addressToInt(bitSelect(addr, 10, 10)) != caha_chiplet_id;
+}
+
 void selectHaStash(TBE tbe) {
   cahaStats.incHaStashEligible();
   if (tbe.no_stash) {
@@ -1582,6 +1599,8 @@ void selectHaStash(TBE tbe) {
       bool cross_die := target_die != caha_chiplet_id;
       if (target.isValid() &&
           (ha_stash_policy != 3 || cahaStats.selectDynamicStash(cross_die)) &&
+          (ha_stash_policy < 4 || !cross_die ||
+           cahaStats.selectSdmStash(tbe.addr, ha_stash_policy, caha_slice_id, sdm_sets)) &&
           (ca_stash_policy == 4 || cahaStats.haCheckCooldownAndCount(cross_die))) {
         tbe.stash_target := target;
         tbe.stash_is_cross := cross_die;

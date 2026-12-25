@@ -131,6 +131,8 @@ machine(MachineType:Cache, "Cache coherency protocol") :
   int caha_chiplet_id, default="-1";
   int caha_slice_id, default="-1";
   int ha_stash_policy := 0;
+  int sdm_sets := 64;
+  int sdm_window := 1024;
   int ca_stash_policy := 3;
   Cycles ca_stash_cold_cycles := 200000;
 
@@ -675,6 +677,7 @@ machine(MachineType:Cache, "Cache coherency protocol") :
     bool amoLocalReused, default="false", desc="AMO residency: first later local reuse has been counted";
     bool is_stashed, default="false", desc="Installed by CHI-Stash";
     bool stash_hit, default="false", desc="Stash line has satisfied a remote DCT";
+    bool sdmPending, default="false", desc="Cross-die stash awaiting first demand DCT";
   }
 
   // Directory entry
@@ -865,6 +868,7 @@ machine(MachineType:Cache, "Cache coherency protocol") :
     Tick feedbackStart, default="0", desc="HA issue tick for a demand read or stash probe";
     bool sampleDemand, default="false", desc="Waiting for the requesting CA's CompAck";
     bool sampleDct, default="false", desc="Demand is served by the opposite die";
+    bool sdmDemandFwd, default="false", desc="Demand forwarding snoop back to the source die";
     bool stash_is_cross, default="false", desc="Stash snoop crosses dies";
     bool is_snp_amo,    desc="Delegato: SnpAMO — owner executes atomic in place";
     bool is_snp_amo_return, desc="Delegato: SnpAMO for AtomicReturn (send old data to requester)";
@@ -1029,7 +1033,7 @@ machine(MachineType:Cache, "Cache coherency protocol") :
   // AMO execution/delegation stats. Counts are per controller; nonzero
   // subsets identify RN-F/L1D, L2/AAN, and HN-F roles.
   AMOStats amoStats, constructor="this";
-  CAHAStashStats cahaStats, owned="yes", constructor="this, m_cache_ptr, m_TBEs_ptr, m_snpTBEs_ptr, m_replTBEs_ptr, m_is_CA, m_caha_chiplet_id, m_caha_slice_id, m_machineID, m_node_id_to_chiplet, MachineType_Cache, static_cast<const Cache_CacheEntry *>(nullptr), Cache_State_SC, Cache_State_UC, Cache_State_SD, Cache_State_UD, m_ca_stash_policy == 3";
+  CAHAStashStats cahaStats, owned="yes", constructor="this, m_cache_ptr, m_TBEs_ptr, m_snpTBEs_ptr, m_replTBEs_ptr, m_is_CA, m_caha_chiplet_id, m_caha_slice_id, m_machineID, m_node_id_to_chiplet, MachineType_Cache, static_cast<const Cache_CacheEntry *>(nullptr), Cache_State_SC, Cache_State_UC, Cache_State_SD, Cache_State_UD, m_ca_stash_policy == 3, m_ha_stash_policy >= 4 ? m_sdm_sets : 0";
 
   // AAN BAT (bypass/admission table): first seen line rejects, later admits.
   // Staged ahead of the AAN dispatch hooks; current CHI flow instantiates it
