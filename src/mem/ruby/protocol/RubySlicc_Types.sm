@@ -326,6 +326,15 @@ structure(CAHAStashStats, external = "yes") {
     MachineID lookupCaMachineId(int, int);
     bool haCheckCooldownAndCount(bool);
     bool selectDynamicStash(bool);
+    void gateDramRead(Addr);
+    void gateRead(Addr, bool);
+    int gateSsl(Addr);
+    bool selectGateStash(Addr, int, bool, int);
+    void recordGateCandidate(bool);
+    void recordStashFill(Addr);
+    void recordStashDct(Addr);
+    void recordStashUnused(Addr);
+    void recordStashLocal(Addr);
     bool selectSdmStash(Addr, int, int, int);
     void observeSdmAdmission(int);
     int sdmBusy();

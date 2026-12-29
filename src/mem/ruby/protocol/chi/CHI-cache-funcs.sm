@@ -58,6 +58,19 @@ MachineID mapAddressToAtomicReturnMachine(Addr addr);
 bool shouldRouteAddressToAAN(Addr addr);
 bool isAANOwner(Addr addr, MachineID owner);
 
+// These IDs match HA_STASH_POLICIES in caha_fs.py.
+bool usesSdm() {
+  return ha_stash_policy >= 4 && ha_stash_policy <= 10;
+}
+
+bool usesDsr() {
+  return ha_stash_policy == 11 || ha_stash_policy == 13;
+}
+
+bool usesSsl() {
+  return ha_stash_policy == 12 || ha_stash_policy == 14;
+}
+
 // Demand data requests share send actions with other CHI transactions.
 bool isCahaDemandRead(TBE tbe) {
   return !tbe.is_local_pf && !tbe.is_remote_pf &&
@@ -71,6 +84,11 @@ void recordCahaDramRead(TBE tbe) {
   if (is_HN && caha_chiplet_id >= 0 && isCahaDemandRead(tbe)) {
     int req_die := cahaStats.chipletForMachine(tbe.requestor);
     if (req_die >= 0) {
+      // Both requesters train DSR. A retry resends via prepareRequestRetry
+      // without passing through Send_ReadNoSnp or Send_ReadNoSnpDMT again.
+      if (usesDsr()) {
+        cahaStats.gateDramRead(tbe.addr);
+      }
       // Only the local requester can benefit from the extra remote copy.
       // With early DMT deallocation, CompAck may precede the data.
       if (ha_stash_policy >= 3 && req_die == caha_chiplet_id &&
@@ -831,6 +849,7 @@ TBE allocateRequestTBE(Addr addr, CHIRequestMsg in_msg), return_by_pointer="yes"
   tbe.respWithSlotId := in_msg.usesSlotId;
   tbe.ns := in_msg.ns;
   tbe.no_stash := in_msg.no_stash;
+  tbe.sourceSsl := in_msg.sourceSsl;
 
   assert(tbe.is_snp_tbe == false);
   assert(tbe.is_repl_tbe == false);
@@ -952,14 +971,14 @@ TBE allocateSnoopTBE(Addr addr, CHIRequestMsg in_msg), return_by_pointer="yes" {
 
   tbe.snpNeedsData := in_msg.retToSrc;
 
-  if (is_CA && ha_stash_policy >= 4 && !in_msg.is_local_pf &&
+  if (is_CA && ha_stash_policy > 0 && !in_msg.is_local_pf &&
       !in_msg.is_remote_pf &&
       (in_msg.type == CHIRequestType:SnpSharedFwd ||
        in_msg.type == CHIRequestType:SnpUniqueFwd ||
        in_msg.type == CHIRequestType:SnpNotSharedDirtyFwd ||
        in_msg.type == CHIRequestType:SnpOnceFwd)) {
-    tbe.sdmDemandFwd := cahaStats.chipletForMachine(tbe.fwdRequestor) ==
-                        1 - caha_chiplet_id;
+    tbe.stashDemandFwd := cahaStats.chipletForMachine(tbe.fwdRequestor) ==
+                          1 - caha_chiplet_id;
   }
 
   // Delegato: extract atomic operation for SnpAMO
@@ -1246,6 +1265,7 @@ void prepareRequestRetry(TBE tbe, CHIRequestMsg & out_msg) {
       tbe.pendReqType == CHIRequestType:WriteEvictFull ||
       tbe.pendReqType == CHIRequestType:WriteEvictOrEvict) {
     out_msg.no_stash := tbe.no_stash;
+    out_msg.sourceSsl := tbe.sourceSsl;
   }
   out_msg.Destination := tbe.pendReqDest;
   out_msg.dataToFwdRequestor := tbe.pendReqD2OrigReq;
@@ -1583,8 +1603,33 @@ void setDataToBeStates(TBE tbe) {
 // The receiving CA's remote-home sets are the only ones that can
 // receive the extra System-Stash traffic. PA[10] is the home die.
 bool isSdmTarget(Addr addr) {
-  return is_CA && ha_stash_policy >= 4 &&
+  return is_CA && usesSdm() &&
          addressToInt(bitSelect(addr, 10, 10)) != caha_chiplet_id;
+}
+
+void recordUnusedStash(Addr addr, CacheEntry entry) {
+  if (entry.stashPending) {
+    cahaStats.recordStashUnused(addr);
+    if (isSdmTarget(addr)) {
+      cahaStats.sdmUnused(addr, ha_stash_policy, caha_slice_id, sdm_sets);
+    }
+  }
+}
+
+bool allowHaStash(TBE tbe, int src_die, bool cross_die) {
+  cahaStats.recordGateCandidate(cross_die);
+  // DSR and ASCC can also suppress a home-local offer. Their Local+
+  // variants bypass only that path, inside selectGateStash.
+  if (usesDsr() || usesSsl()) {
+    return cahaStats.selectGateStash(tbe.addr, src_die, cross_die, tbe.sourceSsl);
+  }
+  if (ha_stash_policy == 3) {
+    return cahaStats.selectDynamicStash(cross_die);
+  }
+  if (cross_die && usesSdm()) {
+    return cahaStats.selectSdmStash(tbe.addr, ha_stash_policy, caha_slice_id, sdm_sets);
+  }
+  return !cross_die || ha_stash_policy == 2;
 }
 
 void selectHaStash(TBE tbe) {
@@ -1593,14 +1638,11 @@ void selectHaStash(TBE tbe) {
     cahaStats.incHaStashSkippedNoStash();
   } else {
     int src_die := cahaStats.chipletForMachine(tbe.requestor);
-    if (src_die >= 0 && (ha_stash_policy >= 2 || src_die != caha_chiplet_id)) {
+    if (src_die >= 0) {
       int target_die := 1 - src_die;
       MachineID target := cahaStats.lookupCaMachineId(target_die, caha_slice_id);
       bool cross_die := target_die != caha_chiplet_id;
-      if (target.isValid() &&
-          (ha_stash_policy != 3 || cahaStats.selectDynamicStash(cross_die)) &&
-          (ha_stash_policy < 4 || !cross_die ||
-           cahaStats.selectSdmStash(tbe.addr, ha_stash_policy, caha_slice_id, sdm_sets)) &&
+      if (target.isValid() && allowHaStash(tbe, src_die, cross_die) &&
           (ca_stash_policy == 4 || cahaStats.haCheckCooldownAndCount(cross_die))) {
         tbe.stash_target := target;
         tbe.stash_is_cross := cross_die;

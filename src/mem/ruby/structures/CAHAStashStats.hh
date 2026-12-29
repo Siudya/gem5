@@ -6,15 +6,100 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include <vector>
 #include "mem/ruby/structures/CacheMemory.hh"
 #include "mem/ruby/structures/CAHAStashPolicy.hh"
+#include "mem/ruby/structures/CAHAGatePolicy.hh"
+#include "mem/ruby/system/RubySystem.hh"
 #include "mem/ruby/common/MachineID.hh"
 #include "mem/ruby/common/IntVec.hh"
 #include "mem/ruby/slicc_interface/AbstractCacheEntry.hh"
 namespace gem5 { namespace ruby {
+// The comparison policies observe the other die without charging a
+// synchronization delay. Count those observations independently of traffic.
+struct CAHAGateState : statistics::Group
+{
+    const int mode;
+    GatePolicy policy;
+    statistics::Scalar remoteQueries, directLocal;
+    statistics::Vector roles, dsrMisses, dsrPsel;
+    statistics::AverageVector dsrSendFraction;
+    statistics::Vector dsrFollowerCandidates, dsrFollowerOffers;
+    statistics::Vector sslReads, sslMisses;
+
+    CAHAGateState(RubySystem *system, int mode)
+      : statistics::Group(system, "cahaGate"), mode(mode),
+        ADD_STAT(remoteQueries, "Decisions using remote role or SSL metadata"),
+        ADD_STAT(directLocal, "Home-local offers bypassing the predictor"),
+        ADD_STAT(roles, "Source and target roles on evaluated candidates"),
+        ADD_STAT(dsrMisses, "Demand DRAM reads per dedicated or follower group"),
+        ADD_STAT(dsrPsel, "Current spill/receive selector on each die"),
+        ADD_STAT(dsrSendFraction, "Fraction of time each die selects spill"),
+        ADD_STAT(dsrFollowerCandidates, "Evaluated DSR followers by source die"),
+        ADD_STAT(dsrFollowerOffers, "Eligible DSR follower offers by source die"),
+        ADD_STAT(sslReads, "CA demand reads training SSL by die"),
+        ADD_STAT(sslMisses, "CA demand misses training SSL by die")
+    {
+        for (auto *v : {&dsrPsel, &dsrFollowerCandidates, &dsrFollowerOffers,
+                        &sslReads, &sslMisses})
+            v->init(2);
+        dsrSendFraction.init(2).precision(6);
+        dsrMisses.init(5);
+        const char *groups[] = {"send0", "receive0", "send1", "receive1",
+                                "follower"};
+        for (unsigned i = 0; i < 5; ++i)
+            dsrMisses.subname(i, groups[i]);
+        roles.init(9);
+        const std::string names[] = {"receive", "neutral", "send"};
+        for (unsigned src = 0; src < 3; ++src)
+            for (unsigned dst = 0; dst < 3; ++dst)
+                roles.subname(3 * src + dst, names[src] + "_" + names[dst]);
+    }
+
+    void preDumpStats() override {
+        statistics::Group::preDumpStats();
+        if (GatePolicy::isDsr(mode)) {
+            for (unsigned die = 0; die < 2; ++die)
+                dsrPsel[die] = policy.psel(die);
+        }
+    }
+
+    void dramRead(Addr addr, unsigned slice) {
+        const unsigned group = policy.dramMiss(addr, slice);
+        ++dsrMisses[group];
+        if (group != GatePolicy::Follower) {
+            const unsigned die = group / 2;
+            dsrSendFraction[die] = policy.psel(die) >= 512;
+        }
+    }
+
+    bool select(Addr addr, unsigned slice, unsigned src, bool cross, int srcSsl) {
+        const auto d = policy.decide(mode, addr, slice, src, cross, srcSsl);
+        if (d.bypass) {
+            ++directLocal;
+            return d.offer;
+        }
+        ++remoteQueries;
+        if (GatePolicy::isDsr(mode)) {
+            ++roles[(d.sourceSends ? 6 : 0) + (d.targetReceives ? 0 : 2)];
+            if (GatePolicy::group(addr, slice) == GatePolicy::Follower) {
+                ++dsrFollowerCandidates[src];
+                if (d.offer)
+                    ++dsrFollowerOffers[src];
+            }
+        } else {
+            const auto role = [](int level) {
+                return level < 16 ? 0 : (level == 31 ? 2 : 1);
+            };
+            ++roles[3 * role(srcSsl) + role(d.targetSsl)];
+        }
+        return d.offer;
+    }
+};
+
 class CAHAStashStats {
   public:
     struct EvictRecord { int evictorDie; bool isDirty; Tick evictTick; bool wasRemoteToHA; };
@@ -35,11 +120,17 @@ class CAHAStashStats {
                    const IntVec &nodeIdToChiplet, MachineType cacheType,
                    const EntryT *, StateT cleanShared, StateT cleanUnique,
                    StateT dirtyShared, StateT dirtyUnique, bool elastic,
-                   int sdmSets = 0)
+                   int sdmSets, int mode, RubySystem *system)
         : nodeIdToChiplet(nodeIdToChiplet), cacheType(cacheType),
-          caElastic(elastic),
+          chiplet(chipletId), slice(sliceId), caElastic(elastic),
           stats(parent, *this)
     {
+        if (GatePolicy::isGate(mode)) {
+            if (!system->cahaGate)
+                system->cahaGate = std::make_shared<CAHAGateState>(system, mode);
+            gate = system->cahaGate.get();
+            assert(gate->mode == mode && sdmSets == 0);
+        }
         if (sdmSets && isCA)
             caSdm.emplace(&stats, sdmSets);
         else if (sdmSets)
@@ -185,6 +276,43 @@ class CAHAStashStats {
         }
         return offer;
     }
+
+    void gateDramRead(Addr addr) { gate->dramRead(addr, slice); }
+    void gateRead(Addr addr, bool miss) {
+        gate->policy.access(addr, slice, chiplet, miss);
+        ++gate->sslReads[chiplet];
+        if (miss)
+            ++gate->sslMisses[chiplet];
+    }
+    int gateSsl(Addr addr) const {
+        return gate->policy.ssl(addr, slice, chiplet);
+    }
+    bool selectGateStash(Addr addr, int src, bool cross, int srcSsl) {
+        return gate->select(addr, slice, src, cross, srcSsl);
+    }
+
+    void recordGateCandidate(bool cross) { ++stats.haStashCandidates[cross]; }
+
+    // A local use can precede a successful demand DCT. Only a DCT or
+    // removal discharges a pending placement, including across stat resets.
+    void recordStashFill(Addr addr) {
+        const auto path = stashPath(addr);
+        ++stats.caStashFills[path];
+        ++pending[path];
+    }
+    void recordStashDct(Addr addr) {
+        const auto path = stashPath(addr);
+        ++stats.caStashFirstDct[path];
+        assert(pending[path]);
+        --pending[path];
+    }
+    void recordStashUnused(Addr addr) {
+        const auto path = stashPath(addr);
+        ++stats.caStashUnused[path];
+        assert(pending[path]);
+        --pending[path];
+    }
+    void recordStashLocal(Addr addr) { ++stats.caStashLocalUses[stashPath(addr)]; }
 
     bool selectSdmStash(Addr addr, int mode, int slice, int sets) {
         const auto group = Sdm::group(Sdm::rank(addr, slice), sets);
@@ -609,6 +737,12 @@ class CAHAStashStats {
     std::optional<int> registeredProbeKey;
     const IntVec &nodeIdToChiplet;
     const MachineType cacheType;
+    const int chiplet, slice;
+    CAHAGateState *gate = nullptr;
+    std::array<unsigned, 2> pending{};
+    unsigned stashPath(Addr addr) const {
+        return int((addr >> 10) & 1) != chiplet;
+    }
 
     struct CaSet {
         int invalidWays = 0;
@@ -770,11 +904,28 @@ class CAHAStashStats {
         ADD_STAT(caStashEvictedUnused, "caStashEvictedUnused count"),
         ADD_STAT(caStashQuotaUpdates, "caStashQuotaUpdates count"),
         ADD_STAT(caStashQuotaSum, "caStashQuotaSum count"),
+        ADD_STAT(haStashCandidates, "Eligible stash candidates by path"),
+        ADD_STAT(caStashFills, "Completed stash fills by path"),
+        ADD_STAT(caStashFirstDct, "First successful demand DCT by path"),
+        ADD_STAT(caStashUnused, "Stash lines removed before a demand DCT by path"),
+        ADD_STAT(caStashPending, "Resident stash lines awaiting demand DCT by path"),
+        ADD_STAT(caStashLocalUses, "First local use of a stashed line by path"),
         ADD_STAT(haReuseCycleBuckets, "HA preventable miss reuse age in Ruby cycles")
       {
+        for (auto *v : {&haStashCandidates, &caStashFills, &caStashFirstDct,
+                        &caStashUnused, &caStashPending, &caStashLocalUses}) {
+            v->init(2);
+            v->subname(0, "local");
+            v->subname(1, "cross");
+        }
         haReuseCycleBuckets.init(5);
         const char *names[] = {"lt10k", "10k_50k", "50k_200k", "200k_1m", "ge1m"};
         for (int i = 0; i < 5; ++i) haReuseCycleBuckets.subname(i, names[i]);
+      }
+      void preDumpStats() override {
+        statistics::Group::preDumpStats();
+        for (unsigned i = 0; i < 2; ++i)
+            caStashPending[i] = owner.pending[i];
       }
       void resetStats() override {
         statistics::Group::resetStats();
@@ -871,6 +1022,8 @@ class CAHAStashStats {
       statistics::Scalar caStashRejectedNoColdOrQuota, caStashDctHits, caStashLocalHits;
       statistics::Scalar caStashReused, caStashEvictedUsed, caStashEvictedUnused;
       statistics::Scalar caStashQuotaUpdates, caStashQuotaSum;
+      statistics::Vector haStashCandidates, caStashFills, caStashFirstDct;
+      statistics::Vector caStashUnused, caStashPending, caStashLocalUses;
       statistics::Vector haReuseCycleBuckets;
     } stats;
 

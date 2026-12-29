@@ -273,12 +273,18 @@ action(Initiate_Request, desc="") {
         cahaStats.incCaStashReused();
       }
       cahaStats.recordCaStashLocalHit();
+      cahaStats.recordStashLocal(address);
       cache_entry.is_stashed := false;
       cache_entry.stash_hit := true;
     }
   }
   DirEntry dir_entry := getDirEntry(address);
   copyCacheAndDir(cache_entry, dir_entry, tbe, initial);
+  if (is_CA && usesSsl() && isCahaDemandRead(tbe)) {
+    // Train both homes and preserve this access's result through the fill.
+    cahaStats.gateRead(address, !tbe.dataValid);
+    tbe.sourceSsl := cahaStats.gateSsl(address);
+  }
   if (isSdmTarget(address) && isCahaDemandRead(tbe)) {
     cahaStats.sdmRead(address, ha_stash_policy, caha_slice_id, sdm_sets,
                       sdm_window, !tbe.dataValid);
@@ -442,12 +448,14 @@ action(Initiate_Replacement, desc="") {
     peek(replTriggerInPort, ReplacementMsg) {
       set_tbe(allocateReplacementTBEOnSlot(address, in_msg.slot));
       tbe.no_stash := in_msg.no_stash;
+      tbe.sourceSsl := in_msg.sourceSsl;
       DPRINTF(RubySlicc, "Allocated replacement TBE on slot %d\n", tbe.storSlot);
     }
   } else {
     set_tbe(allocateReplacementTBE(address));
     peek(replTriggerInPort, ReplacementMsg) {
       tbe.no_stash := in_msg.no_stash;
+      tbe.sourceSsl := in_msg.sourceSsl;
     }
     DPRINTF(RubySlicc, "Allocated replacement TBE on new slot %d\n", tbe.storSlot);
   }
@@ -2488,6 +2496,10 @@ action(Send_WriteBackOrWriteEvict, desc="") {
   assert(is_valid(tbe));
   if (is_CA) {
     cahaStats.recordCaDownstreamEviction(address, caha_chiplet_id, tbe.dataDirty, false);
+    // Non-demand fills and direct copybacks do not train an SSL.
+    if (usesSsl() && tbe.sourceSsl < 0) {
+      tbe.sourceSsl := cahaStats.gateSsl(address);
+    }
   }
   assert(tbe.dataBlkValid.isFull());
   assert(tbe.dataValid ||
@@ -2507,6 +2519,7 @@ action(Send_WriteBackOrWriteEvict, desc="") {
     }
     out_msg.Destination.add(mapAddressToDownstreamMachine(tbe.addr));
     out_msg.no_stash := tbe.no_stash;
+    out_msg.sourceSsl := tbe.sourceSsl;
     allowRequestRetry(tbe, out_msg);
     // Delegato fix_2: piggyback L1D AMO reuse flag to L2
     if (is_valid(cache_entry)) {
@@ -3859,7 +3872,7 @@ action(Receive_SnpResp, desc="") {
   peek(rspInPort, CHIResponseMsg) {
     if (ha_stash_policy >= 3 && tbe.stash_active && tbe.stash_is_cross) {
       cahaStats.observeAdmission(in_msg.dataPull, curTick() - tbe.feedbackStart);
-      if (ha_stash_policy >= 4) {
+      if (usesSdm()) {
         cahaStats.observeSdmAdmission(in_msg.cBusy);
       }
     }
@@ -4386,11 +4399,14 @@ action(Send_Data, desc="") {
 
   // Count one complete transfer to the original die, never a SnpRespData
   // beat to the HA. A local hit may have cleared the Telum stash mark.
-  if (tbe.sdmDemandFwd && tbe.snd_destination == tbe.fwdRequestor &&
+  if (tbe.stashDemandFwd && tbe.snd_destination == tbe.fwdRequestor &&
       tbe.snd_pendBytes.count() == 0 && is_valid(cache_entry) &&
-      cache_entry.sdmPending) {
-    cahaStats.sdmDct(address, ha_stash_policy, caha_slice_id, sdm_sets);
-    cache_entry.sdmPending := false;
+      cache_entry.stashPending) {
+    cahaStats.recordStashDct(address);
+    if (isSdmTarget(address)) {
+      cahaStats.sdmDct(address, ha_stash_policy, caha_slice_id, sdm_sets);
+    }
+    cache_entry.stashPending := false;
   }
   // send next chunk (if any) next cycle
   scheduleSendData(tbe, 1);
@@ -4736,9 +4752,7 @@ action(Finalize_UpdateCacheFromTBE, desc="") {
       if (is_AAN) {
         aanBAT.noteDrop(address);
       }
-      if (cache_entry.sdmPending) {
-        cahaStats.sdmUnused(address, ha_stash_policy, caha_slice_id, sdm_sets);
-      }
+      recordUnusedStash(address, cache_entry);
       cache.deallocate(address);
       unset_cache_entry();
     }
@@ -4773,9 +4787,7 @@ action(Deallocate_CacheBlock, desc="") {
   if (is_AAN) {
     aanBAT.noteDrop(address);
   }
-  if (cache_entry.sdmPending) {
-    cahaStats.sdmUnused(address, ha_stash_policy, caha_slice_id, sdm_sets);
-  }
+  recordUnusedStash(address, cache_entry);
   cache.deallocate(address);
   unset_cache_entry();
 }
@@ -4815,9 +4827,10 @@ action(CheckCacheFill, desc="") {
     if (tbe.is_stash_fill) {
       cache_entry.is_stashed := true;
       cache_entry.stash_hit := false;
+      cache_entry.stashPending := true;
+      cahaStats.recordStashFill(address);
       if (isSdmTarget(address)) {
         cahaStats.sdmFill(address, ha_stash_policy, caha_slice_id, sdm_sets, sdm_window);
-        cache_entry.sdmPending := true;
       }
       cache.setLRU(address);
     }
@@ -4848,6 +4861,7 @@ action(CheckCacheFill, desc="") {
       enqueue(replTriggerOutPort, ReplacementMsg, 0) {
         out_msg.addr := victim_addr;
         out_msg.from_addr := address;
+        out_msg.sourceSsl := tbe.sourceSsl;
         out_msg.no_stash := tbe.no_stash || tbe.is_stash_fill ||
                             victim_entry.is_stashed;
         if (tbe.is_stash_fill) {

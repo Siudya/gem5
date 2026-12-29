@@ -63,3 +63,4 @@ Source('DelegatoPredictor.cc')
 if env['CONF']['RUBY_PROTOCOL_CHI']:
     Source('MN_TBETable.cc')
     GTest('CAHAStashPolicy.test', 'CAHAStashPolicy.test.cc')
+    GTest('CAHAGatePolicy.test', 'CAHAGatePolicy.test.cc')

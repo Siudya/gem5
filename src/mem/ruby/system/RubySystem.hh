@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <list>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 
@@ -64,6 +65,7 @@ namespace ruby
 
 class Network;
 class AbstractController;
+struct CAHAGateState;
 
 class RubySystem : public ClockedObject
 {
@@ -234,6 +236,8 @@ class RubySystem : public ClockedObject
     bool routeTableInitialized = false;
 
   public:
+    // All CA and HA slices share the optional predictor of this system.
+    std::shared_ptr<CAHAGateState> cahaGate;
     Profiler* m_profiler;
     CacheRecorder* m_cache_recorder;
     std::vector<std::map<uint32_t, AbstractController *> > m_abstract_controls;

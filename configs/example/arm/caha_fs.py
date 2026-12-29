@@ -80,6 +80,7 @@ HA_STASH_POLICIES = {
     "none": 0, "local": 1, "system": 2, "dynamic": 3,
     "sdm-aa": 4, "sdm-ab": 5, "sdm-ba": 6, "hybrid": 7,
     "latency-only": 8, "sdm-only": 9, "hybrid-v2": 10,
+    "dsr-gate": 11, "ascc-gate": 12, "local-dsr": 13, "local-ssl": 14,
 }
 
 
@@ -396,7 +397,7 @@ def create(args):
             cntrl.hnf_chiplet_id = node_id_to_chiplet[version]
             cntrl.node_id_to_chiplet = node_id_to_chiplet
             cntrl.ha_stash_policy = ha_policy
-            if ha_policy >= 4:
+            if 4 <= ha_policy <= 10:
                 cntrl.sdm_sets = args.sdm_sets
                 cntrl.sdm_window = args.sdm_window
             cntrl.ca_stash_policy = {"naive": 0, "invalid": 1, "cold": 2, "elastic": 3, "telum": 4}[args.ca_stash_policy]
@@ -407,8 +408,10 @@ def create(args):
             cntrl.hnf_amo_policy = 0
             cntrl.cache_block_size_bits = block_size_bits
             cntrl.ha_stash_policy = ha_policy
-            if ha_policy >= 4:
+            if ha_policy:
+                # Attribute completed stash DCTs to the original die.
                 cntrl.node_id_to_chiplet = node_id_to_chiplet
+            if 4 <= ha_policy <= 10:
                 cntrl.sdm_sets = args.sdm_sets
                 cntrl.sdm_window = args.sdm_window
             cntrl.ca_stash_policy = {"naive": 0, "invalid": 1, "cold": 2, "elastic": 3, "telum": 4}[args.ca_stash_policy]
@@ -617,8 +620,8 @@ def main():
     if ha_policy >= 4:
         if (args.cacheline_size != 64 or args.l3_assoc != 16 or
                 toMemorySize(args.l3_size) != 1024 * 1024):
-            parser.error("SDM requires 1MiB per CA slice, 16 ways and 64B cache lines")
-        if not 1 <= args.sdm_window <= 65536:
+            parser.error("SDM and gate policies require 1MiB per CA slice, 16 ways and 64B cache lines")
+        if ha_policy <= 10 and not 1 <= args.sdm_window <= 65536:
             parser.error("--sdm-window must be in [1, 65536]")
 
     if args.bare_metal:
